@@ -3,6 +3,114 @@ import AppKit
 /// Plain-text Markdown editor with formatting commands for the Format menu.
 final class MarkdownTextView: NSTextView {
     var onEscape: (() -> Void)?
+    /// Images to add at a character index (drop, paste or Insert Image…).
+    var onInsertImages: (([ImageSource], Int) -> Void)?
+    var onChooseImages: (() -> Void)?
+    /// Rename the image file (decoded name) referenced in the document.
+    var onRenameImage: ((String) -> Void)?
+
+    // MARK: - Images: drawing
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let lm = layoutManager, let tc = textContainer, let ts = textStorage, ts.length > 0 else { return }
+        // Look a bit above the dirty rect: an image is drawn below its own line.
+        var area = dirtyRect
+        area.origin.y -= 2000
+        area.size.height += 2000
+        let glyphs = lm.glyphRange(forBoundingRect: area, in: tc)
+        let chars = lm.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        let ns = string as NSString
+        var offsets: [Int: CGFloat] = [:]
+        ts.enumerateAttribute(.outlinerImage, in: chars) { value, range, _ in
+            guard let info = value as? InlineImage else { return }
+            let para = ns.paragraphRange(for: range)
+            var last = NSMaxRange(para) - 1
+            if last > para.location, ns.character(at: last) == 10 { last -= 1 }
+            let glyph = lm.glyphIndexForCharacter(at: max(para.location, last))
+            let used = lm.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+            let offset = offsets[para.location, default: 0]
+            let origin = textContainerOrigin
+            let rect = NSRect(x: origin.x + tc.lineFragmentPadding,
+                              y: origin.y + used.maxY + 6 + offset,
+                              width: info.size.width, height: info.size.height)
+            offsets[para.location] = offset + info.size.height + 8
+            guard rect.intersects(dirtyRect) else { return }
+            info.image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1,
+                            respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+        }
+    }
+
+    // MARK: - Images: drop, paste, insert
+
+    override var acceptableDragTypes: [NSPasteboard.PasteboardType] {
+        super.acceptableDragTypes + [.fileURL, .png, .tiff]
+            + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) }
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let op = super.draggingEntered(sender)
+        return hasImages(sender) ? .copy : op
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let op = super.draggingUpdated(sender)
+        return hasImages(sender) ? .copy : op
+    }
+
+    private func hasImages(_ sender: NSDraggingInfo) -> Bool {
+        isEditable && !ImageRefs.sources(from: sender.draggingPasteboard, preferText: false).isEmpty
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let sources = ImageRefs.sources(from: sender.draggingPasteboard, preferText: false)
+        guard isEditable, !sources.isEmpty, let onInsertImages else { return super.performDragOperation(sender) }
+        let index = characterIndexForInsertion(at: convert(sender.draggingLocation, from: nil))
+        cleanUpAfterDragOperation()
+        window?.makeFirstResponder(self)
+        onInsertImages(sources, index)
+        return true
+    }
+
+    override func paste(_ sender: Any?) {
+        let sources = ImageRefs.sources(from: .general, preferText: true)
+        if isEditable, !sources.isEmpty, let onInsertImages {
+            onInsertImages(sources, selectedRange().location)
+        } else {
+            super.paste(sender)
+        }
+    }
+
+    @objc func insertImage(_ sender: Any?) { onChooseImages?() }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        let index = characterIndexForInsertion(at: convert(event.locationInWindow, from: nil))
+        let ns = string as NSString
+        guard index <= ns.length else { return menu }
+        let para = ns.paragraphRange(for: NSRange(location: min(index, ns.length), length: 0))
+        let names = ImageRefs.regex.matches(in: string, range: para).compactMap {
+            ImageRefs.localName(ns.substring(with: $0.range(at: 2)))
+        }
+        var items: [NSMenuItem] = []
+        for name in names {
+            let item = NSMenuItem(title: names.count > 1 ? "Rename Image “\(name)”…" : "Rename Image…",
+                                  action: #selector(renameImageItem(_:)), keyEquivalent: "")
+            item.representedObject = name
+            item.target = self
+            items.append(item)
+        }
+        let insert = NSMenuItem(title: "Insert Image…", action: #selector(insertImage(_:)), keyEquivalent: "")
+        insert.target = self
+        items.append(insert)
+        items.append(.separator())
+        for (i, item) in items.enumerated() { menu.insertItem(item, at: i) }
+        return menu
+    }
+
+    @objc private func renameImageItem(_ sender: NSMenuItem) {
+        if let name = sender.representedObject as? String { onRenameImage?(name) }
+    }
 
     override func cancelOperation(_ sender: Any?) {
         if let onEscape { onEscape() } else { super.cancelOperation(sender) }

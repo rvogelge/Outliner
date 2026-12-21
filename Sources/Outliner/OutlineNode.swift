@@ -9,6 +9,8 @@ final class OutlineNode: NSObject {
     var title: String
     weak var parent: OutlineNode?
     var children: [OutlineNode] = []
+    /// Hashtags found in the document (lower-cased).
+    var tags: Set<String> = []
 
     /// Only set for the invisible root node.
     private let rootFolder: URL?
@@ -74,6 +76,9 @@ final class OutlineNode: NSObject {
         }
         return false
     }
+
+    /// This node and all descendants, depth-first.
+    var subtree: [OutlineNode] { [self] + children.flatMap(\.subtree) }
 
     var descendantCount: Int {
         children.reduce(children.count) { $0 + $1.descendantCount }

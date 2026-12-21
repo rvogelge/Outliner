@@ -1,23 +1,25 @@
 import AppKit
 
-final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation, NSToolbarItemValidation,
-                                  NavigatorDelegate, EditorDelegate {
+final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate, NSMenuItemValidation, NSToolbarItemValidation,
+                                  NavigatorDelegate, EditorDelegate, TagsDelegate {
     private let split = NSSplitViewController()
     let navigator = NavigatorViewController()
     let editor = EditorViewController()
+    let tagsPanel = TagsViewController()
+    private lazy var sidebarController = SidebarViewController(navigator: navigator, tags: tagsPanel)
     private(set) var store: DocumentStore!
     private var watcher: FileWatcher?
     private var ignoreFileEventsUntil = Date.distantPast
 
     init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 720),
+        let window = OutlinerWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 720),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.title = "Outliner"
         window.minSize = NSSize(width: 640, height: 400)
         super.init(window: window)
 
-        let sidebar = NSSplitViewItem(sidebarWithViewController: navigator)
+        let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarController)
         sidebar.minimumThickness = 180
         sidebar.maximumThickness = 480
         sidebar.canCollapse = true
@@ -37,9 +39,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
         window.toolbarStyle = .unified
+        // No separate title-bar band over the document: it started 2 pt left of the sidebar
+        // divider and left a visible step. The sidebar now runs to the top edge.
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
 
         navigator.delegate = self
         editor.delegate = self
+        tagsPanel.delegate = self
+        window.onControlTab = { [weak self] in self?.switchFocus(nil) }
 
         openRoot(Settings.rootURL)
         NotificationCenter.default.addObserver(self, selector: #selector(rootChanged), name: .rootFolderChanged, object: nil)
@@ -58,7 +66,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         store.didMutate = { [weak self] in self?.ignoreFileEventsUntil = Date().addingTimeInterval(1.5) }
         navigator.store = store
         editor.store = store
+        tagsPanel.clearSelection(nil)
+        navigator.setFilter([])
         navigator.reload(expandedPaths: Settings.expandedPaths, select: Settings.lastSelectedPath)
+        refreshTags()
         editor.show(navigator.selectedNode)
         updateTitle()
         watcher = FileWatcher(url: url) { [weak self] events in self?.handleFileEvents(events) }
@@ -67,7 +78,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     func saveState() {
         editor.saveNow()
-        Settings.expandedPaths = navigator.expandedPaths()
+        Settings.expandedPaths = navigator.persistentExpandedPaths
         Settings.lastSelectedPath = navigator.selectedNode?.pathComponents
     }
 
@@ -106,6 +117,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let editorPath = editor.node?.pathComponents
         store.reload()
         navigator.reload(expandedPaths: expanded, select: selectedPath)
+        refreshTags()
         if let editorPath, let node = store.root.node(at: editorPath), node.hasFile || editor.node?.hasFile == false {
             editor.rebind(to: node)
         } else if editorPath != nil {
@@ -139,7 +151,102 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         do { try change() } catch { present(error) }
         navigator.rebuild(expanded: expanded, select: node)
         if let node { editor.reloadIfShowing(node) }
+        refreshTags()
         updateTitle()
+    }
+
+    // MARK: - Tags
+
+    /// Updates the tag list (and the filtered tree) after documents changed.
+    private func refreshTags() {
+        _ = store.consumeTagsChanged()
+        tagsPanel.update(store.allTags())
+        if navigator.isFiltering { navigator.refilter() }
+    }
+
+    func tagsSelectionChanged(_ tags: Set<String>) {
+        editor.saveNow()
+        navigator.setFilter(tags)
+        if let selected = navigator.selectedNode, selected !== editor.node { editor.show(selected); updateTitle() }
+    }
+
+    func tagsRequestRename(_ tag: String) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rename tag #\(tag)"
+        alert.informativeText = "Every document with this tag is changed (nested tags like #\(tag)/… too)."
+        let field = NSTextField(string: tag)
+        field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            guard let new = Tags.normalize(field.stringValue) else { NSSound.beep(); return }
+            guard new != tag else { return }
+            self.changeTag(tag, to: new)
+        }
+    }
+
+    func tagsRequestDelete(_ tag: String) {
+        guard let window else { return }
+        let count = store.root.subtree.filter { Tags.matches($0.tags, tag) }.count
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Delete tag #\(tag)?"
+        alert.informativeText = "The tag is removed from \(count) document\(count == 1 ? "" : "s"). The documents stay."
+        alert.addButton(withTitle: "Delete Tag")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            if response == .alertFirstButtonReturn { self?.changeTag(tag, to: nil) }
+        }
+    }
+
+    private func changeTag(_ tag: String, to new: String?) {
+        editor.saveNow()
+        let changed = store.replaceTag(tag, with: new)
+        if let open = editor.node, changed.contains(where: { $0 === open }) { editor.reloadIfShowing(open) }
+        refreshTags()
+        if let new { tagsPanel.select(new) }
+    }
+
+    @objc func addTag(_ sender: Any?) {
+        guard let window, editor.node != nil else { NSSound.beep(); return }
+        let alert = NSAlert()
+        alert.messageText = "Add tag"
+        alert.informativeText = "Adds #tag below the title. Use tag/subtag for nested tags."
+        let box = NSComboBox(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
+        let existing = store.allTags().map(\.name).filter { !editor.currentTags.contains($0) }
+        box.addItems(withObjectValues: existing)
+        box.completes = true
+        box.numberOfVisibleItems = 12
+        alert.accessoryView = box
+        alert.addButton(withTitle: "Add")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = box
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            guard let tag = Tags.normalize(box.stringValue) else { NSSound.beep(); return }
+            self.editor.addTag(tag)
+        }
+    }
+
+    @objc func removeTag(_ sender: Any?) {
+        guard let window else { return }
+        let tags = editor.currentTags.sorted()
+        guard !tags.isEmpty else { NSSound.beep(); return }
+        let alert = NSAlert()
+        alert.messageText = "Remove tag"
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
+        popup.addItems(withTitles: tags.map { "#" + $0 })
+        alert.accessoryView = popup
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            self?.editor.removeTag(tags[popup.indexOfSelectedItem])
+        }
     }
 
     // MARK: - Actions (menu / toolbar)
@@ -158,9 +265,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     private func createDocument(in parent: OutlineNode, at index: Int) {
         var created: OutlineNode?
+        let filterTags = navigator.filterTags.sorted()
         performTreeChange(select: nil) {
-            created = try store.createDocument(in: parent, at: index)
+            let node = try store.createDocument(in: parent, at: index)
+            if !filterTags.isEmpty {
+                try store.write("# \(node.title)\n" + filterTags.map { "#" + $0 }.joined(separator: " ") + "\n\n", to: node)
+            }
+            created = node
         }
+        refreshTags()
         guard let created else { return }
         navigator.select(created)
         editor.show(created)
@@ -194,6 +307,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             ? (parent.isRoot ? nil : parent)
             : parent.children[min(index, parent.children.count - 1)]
         navigator.rebuild(expanded: expanded, select: next)
+        refreshTags()
         editor.show(next)
         updateTitle()
         window?.makeFirstResponder(navigator.outlineView)
@@ -214,15 +328,289 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc func saveOutlineDocument(_ sender: Any?) { editor.saveNow() }
 
+    // MARK: - Copy & paste documents
+
+    /// The document the copy/mail commands act on.
+    private var actionNode: OutlineNode? { navigator.selectedNode ?? editor.node }
+
+    /// ⌘C while the navigator has focus (the editor handles its own ⌘C).
+    @objc func copy(_ sender: Any?) { copyDocument(sender) }
+
+    /// ⌘V while the navigator has focus.
+    @objc func paste(_ sender: Any?) { pasteDocument(sender) }
+
+    @objc func copyDocument(_ sender: Any?) {
+        guard let node = actionNode else { NSSound.beep(); return }
+        editor.saveNow()
+        Exporter.copy(node, store: store)
+    }
+
+    @objc func pasteDocument(_ sender: Any?) { pasteDocuments(asChild: false) }
+    @objc func pasteAsChildDocument(_ sender: Any?) { pasteDocuments(asChild: true) }
+
+    @objc func duplicateDocument(_ sender: Any?) {
+        guard let node = navigator.selectedNode, let parent = node.parent, let index = node.indexInParent else {
+            NSSound.beep(); return
+        }
+        var copy: OutlineNode?
+        performTreeChange(select: nil) {
+            copy = try store.copyDocument(from: node.fileURL, to: parent, at: index + 1)
+        }
+        if let copy { navigator.select(copy); editor.show(copy); updateTitle() }
+    }
+
+    private var pasteboardHasDocument: Bool {
+        let pb = NSPasteboard.general
+        if pb.string(forType: Exporter.nodePasteboardType) != nil { return true }
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           urls.contains(where: { $0.pathExtension.lowercased() == "md" }) { return true }
+        return pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
+    /// Pastes an Outliner document, .md files from Finder, or plain text as new document(s).
+    private func pasteDocuments(asChild: Bool) {
+        let pb = NSPasteboard.general
+        let selected = navigator.selectedNode
+        let parent = asChild ? (selected ?? store.root) : (selected?.parent ?? store.root)
+        var index = asChild ? parent.children.count : (selected?.indexInParent).map { $0 + 1 } ?? parent.children.count
+        var created: [OutlineNode] = []
+        performTreeChange(select: nil) {
+            if let path = pb.string(forType: Exporter.nodePasteboardType) {
+                created.append(try store.copyDocument(from: URL(fileURLWithPath: path), to: parent, at: index))
+            } else if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+                      case let docs = urls.filter({ $0.pathExtension.lowercased() == "md" }), !docs.isEmpty {
+                for url in docs {
+                    created.append(try store.copyDocument(from: url, to: parent, at: index))
+                    index += 1
+                }
+            } else if let text = pb.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                created.append(try store.createDocument(fromText: text, in: parent, at: index))
+            } else {
+                NSSound.beep()
+            }
+        }
+        guard let first = created.first else { return }
+        navigator.select(first)
+        editor.show(first)
+        updateTitle()
+        window?.makeFirstResponder(navigator.outlineView)
+    }
+
+    // MARK: - Mail & share
+
+    @objc func mailDocument(_ sender: Any?) {
+        guard let node = actionNode else { NSSound.beep(); return }
+        editor.saveNow()
+        sendMail(subject: node.title, items: [Exporter.richText(node, store: store)])
+    }
+
+    @objc func mailDocumentAsAttachments(_ sender: Any?) {
+        guard let node = actionNode else { NSSound.beep(); return }
+        editor.saveNow()
+        let files = Exporter.documentFiles(node, store: store) + Exporter.imageFiles(node, store: store)
+        sendMail(subject: node.title, items: files)
+    }
+
+    private func sendMail(subject: String, items: [Any]) {
+        guard let service = NSSharingService(named: .composeEmail), service.canPerform(withItems: items) else {
+            let alert = NSAlert()
+            alert.messageText = "Mail is not available"
+            alert.informativeText = "Set up an account in the Mail app, or use the Share button to send the document another way."
+            if let window { alert.beginSheetModal(for: window) }
+            return
+        }
+        service.subject = subject
+        service.perform(withItems: items)
+    }
+
+    // Share: each target gets content it can show the images with.
+
+    private enum ShareTarget: Equatable {
+        case mail, messages, airDrop, savePDF, more
+        case service(String)   // other share extensions (Notes, …) by title
+    }
+
+    private final class ShareChoice: NSObject {
+        let target: ShareTarget
+        init(_ target: ShareTarget) { self.target = target }
+    }
+
+    /// Fills a menu with the share targets (rebuilt each time it opens).
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func add(_ title: String, _ symbol: String?, _ image: NSImage?, _ target: ShareTarget) {
+            let item = NSMenuItem(title: title, action: #selector(shareChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = image ?? symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+            item.image?.size = NSSize(width: 16, height: 16)
+            item.representedObject = ShareChoice(target)
+            menu.addItem(item)
+        }
+        let mail = NSSharingService(named: .composeEmail)
+        let messages = NSSharingService(named: .composeMessage)
+        let airDrop = NSSharingService(named: .sendViaAirDrop)
+        add("Mail (images inline)", "envelope", mail?.image, .mail)
+        add("Messages (text + images)", "message", messages?.image, .messages)
+        add("AirDrop (PDF)", "airplayaudio", airDrop?.image, .airDrop)
+
+        let known = Set([mail?.title, messages?.title, airDrop?.title].compactMap { $0 })
+        let probe: [Any] = [NSAttributedString(string: "Outliner")]
+        let others = NSSharingService.sharingServices(forItems: probe).filter { !known.contains($0.title) }
+        if !others.isEmpty {
+            menu.addItem(.separator())
+            for service in others { add(service.title, nil, service.image, .service(service.title)) }
+        }
+        menu.addItem(.separator())
+        add("Save as PDF…", "doc.richtext", nil, .savePDF)
+        add("More…", "ellipsis.circle", nil, .more)
+    }
+
+    @objc private func shareChosen(_ sender: NSMenuItem) {
+        guard let choice = sender.representedObject as? ShareChoice, let node = actionNode else { NSSound.beep(); return }
+        editor.saveNow()
+        do {
+            switch choice.target {
+            case .mail:
+                sendMail(subject: node.title, items: [Exporter.richText(node, store: store)])
+            case .messages:
+                let items: [Any] = [Exporter.plainTextWithoutImages(node, store: store)] + Exporter.imageFiles(node, store: store)
+                perform(.composeMessage, items: items, subject: node.title)
+            case .airDrop:
+                perform(.sendViaAirDrop, items: [try Exporter.pdf(node, store: store)], subject: node.title)
+            case .service(let title):
+                let rich = Exporter.richText(node, store: store)
+                guard let service = NSSharingService.sharingServices(forItems: [rich]).first(where: { $0.title == title })
+                else { NSSound.beep(); return }
+                service.subject = node.title
+                service.perform(withItems: [rich])
+            case .savePDF:
+                savePDF(node)
+            case .more:
+                let pdf = try Exporter.pdf(node, store: store)
+                let picker = NSSharingServicePicker(items: [pdf])
+                if let view = window?.contentView {
+                    picker.show(relativeTo: NSRect(x: view.bounds.maxX - 120, y: view.bounds.maxY - 4, width: 1, height: 1),
+                                of: view, preferredEdge: .minY)
+                }
+            }
+        } catch {
+            present(error)
+        }
+    }
+
+    private func perform(_ name: NSSharingService.Name, items: [Any], subject: String) {
+        guard let service = NSSharingService(named: name), service.canPerform(withItems: items) else {
+            NSSound.beep(); return
+        }
+        service.subject = subject
+        service.perform(withItems: items)
+    }
+
+    private func savePDF(_ node: OutlineNode) {
+        guard let window else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = node.title + ".pdf"
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url, let self else { return }
+            do {
+                try? FileManager.default.removeItem(at: url)
+                try Exporter.writePDF(node, store: self.store, to: url)
+            } catch {
+                self.present(error)
+            }
+        }
+    }
+
+    func makeShareMenu() -> NSMenu {
+        let menu = NSMenu(title: "Share")
+        menu.delegate = self
+        return menu
+    }
+
+    // MARK: - Import from Apple Notes
+
+    private var importController: ImportNotesController?
+
+    @objc func importFromNotes(_ sender: Any?) {
+        guard let window, importController == nil else { return }
+        editor.saveNow()
+        let selected = navigator.selectedNode
+        let controller = ImportNotesController(selectedTitle: selected?.title)
+        importController = controller
+        controller.onCancel = { [weak self] in self?.endImportSheet() }
+        controller.onImport = { [weak self] accounts, notes, intoSelected in
+            guard let self else { return }
+            self.endImportSheet()
+            let target = intoSelected ? (selected ?? self.store.root) : self.store.root
+            self.finishImport(accounts: accounts, notes: notes, into: target)
+        }
+        window.beginSheet(controller.window!)
+        controller.loadFolders()
+    }
+
+    private func endImportSheet() {
+        if let sheet = importController?.window { window?.endSheet(sheet) }
+        importController = nil
+    }
+
+    private func finishImport(accounts: [NotesFolder], notes: [String: [ImportedNote]], into target: OutlineNode) {
+        let expanded = navigator.expandedNodes()
+        var summary = NotesImporter.Summary()
+        var failure: Error?
+        do {
+            summary = try NotesImporter.write(accounts: accounts, notes: notes, into: target, store: store)
+        } catch {
+            failure = error
+        }
+        navigator.rebuild(expanded: expanded + (target.isRoot ? [] : [target]), select: summary.firstCreated)
+        refreshTags()
+        if let first = summary.firstCreated { editor.show(first) }
+        updateTitle()
+
+        guard let window else { return }
+        let alert = NSAlert()
+        if let failure {
+            alert.alertStyle = .warning
+            alert.messageText = "The import stopped early"
+            alert.informativeText = "\(failure.localizedDescription)\n\nImported so far: \(summary.notes) notes in \(summary.folders) folders."
+        } else {
+            alert.messageText = "Imported \(summary.notes) note\(summary.notes == 1 ? "" : "s") in \(summary.folders) folder\(summary.folders == 1 ? "" : "s")"
+            alert.informativeText = summary.skippedLocked > 0
+                ? "\(summary.skippedLocked) locked note\(summary.skippedLocked == 1 ? " was" : "s were") skipped."
+                : "Your notes in Apple Notes were not changed."
+        }
+        alert.beginSheetModal(for: window)
+    }
+
     @objc func moveDocumentUp(_ sender: Any?) { move(.up) }
     @objc func moveDocumentDown(_ sender: Any?) { move(.down) }
     @objc func moveDocumentLeft(_ sender: Any?) { move(.left) }
     @objc func moveDocumentRight(_ sender: Any?) { move(.right) }
 
+    /// ⌃⇥: jump between the document tree and the document (the tag list is skipped).
+    @objc func switchFocus(_ sender: Any?) {
+        guard let window else { return }
+        if window.firstResponder === editor.textView {
+            editor.saveNow()
+            if let node = editor.node, navigator.selectedNode !== node { navigator.select(node) }
+            window.makeFirstResponder(navigator.outlineView)
+        } else if editor.node != nil {
+            editor.focus()
+        } else {
+            window.makeFirstResponder(navigator.outlineView)
+        }
+    }
+
     @objc func focusNavigator(_ sender: Any?) { window?.makeFirstResponder(navigator.outlineView) }
     @objc func focusEditor(_ sender: Any?) { editor.focus() }
 
     private func move(_ direction: MoveDirection) {
+        if navigator.isFiltering {
+            NSSound.beep()
+            editor.updateStatus(warning: "Moving is off while a tag filter is on. Press Esc in the tag list to show all documents.")
+            return
+        }
         guard let node = navigator.selectedNode, let parent = node.parent, let index = node.indexInParent else { return }
         let target: (OutlineNode, Int)?
         switch direction {
@@ -254,15 +642,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         switch action {
         case #selector(deleteOutlineDocument(_:)), #selector(renameOutlineDocument(_:)):
             return selected != nil
+        case #selector(moveDocumentUp(_:)) where navigator.isFiltering:
+            return false
         case #selector(moveDocumentUp(_:)):
             return (selected?.indexInParent ?? 0) > 0
+        case #selector(moveDocumentDown(_:)) where navigator.isFiltering:
+            return false
         case #selector(moveDocumentDown(_:)):
             guard let s = selected, let i = s.indexInParent else { return false }
             return i < s.parent!.children.count - 1
+        case #selector(moveDocumentLeft(_:)) where navigator.isFiltering:
+            return false
         case #selector(moveDocumentLeft(_:)):
             return selected?.parent?.isRoot == false
+        case #selector(moveDocumentRight(_:)) where navigator.isFiltering:
+            return false
         case #selector(moveDocumentRight(_:)):
             return (selected?.indexInParent ?? 0) > 0
+        case #selector(copy(_:)), #selector(duplicateDocument(_:)):
+            return selected != nil
+        case #selector(copyDocument(_:)), #selector(mailDocument(_:)), #selector(mailDocumentAsAttachments(_:)):
+            return actionNode != nil
+        case #selector(paste(_:)), #selector(pasteDocument(_:)), #selector(pasteAsChildDocument(_:)):
+            return pasteboardHasDocument
+        case #selector(addTag(_:)):
+            return editor.node != nil
+        case #selector(removeTag(_:)):
+            return !editor.currentTags.isEmpty
         case #selector(saveOutlineDocument(_:)), #selector(focusEditor(_:)):
             return editor.node != nil
         default:
@@ -301,7 +707,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     func navigatorRequestsDelete(_ nav: NavigatorViewController) { deleteOutlineDocument(nil) }
 
     func navigatorExpansionChanged(_ nav: NavigatorViewController) {
-        Settings.expandedPaths = navigator.expandedPaths()
+        Settings.expandedPaths = navigator.persistentExpandedPaths
     }
 
     // MARK: - EditorDelegate
@@ -313,6 +719,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     func editor(_ editor: EditorViewController, didSave node: OutlineNode) {
         navigator.refresh(node)
+        if store.consumeTagsChanged() { refreshTags() }
     }
 
     func editorRequestsNavigatorFocus(_ editor: EditorViewController) {
@@ -347,23 +754,40 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
                  symbol: "arrow.left", action: #selector(moveDocumentLeft(_:))),
         ToolItem(id: .init("indent"), label: "In a Level", tip: "Move into the document above (⌘→ in the navigator)",
                  symbol: "arrow.right", action: #selector(moveDocumentRight(_:))),
+        ToolItem(id: .init("tag"), label: "Add Tag", tip: "Add a tag to the document (⇧⌘T)",
+                 symbol: "tag", action: #selector(addTag(_:))),
+        ToolItem(id: .init("mail"), label: "Mail", tip: "Send the document by mail (⇧⌘M)",
+                 symbol: "envelope", action: #selector(mailDocument(_:))),
+        ToolItem(id: .init("importNotes"), label: "Import Notes", tip: "Import from Apple Notes",
+                 symbol: "square.and.arrow.down", action: #selector(importFromNotes(_:))),
         ToolItem(id: .init("reveal"), label: "Show in Finder", tip: "Show the file in Finder (⇧⌘R)",
                  symbol: "folder", action: #selector(revealInFinder(_:))),
     ]
+
+    private static let shareItem = NSToolbarItem.Identifier("share")
 
     private static func ids(_ names: String...) -> [NSToolbarItem.Identifier] { names.map { .init($0) } }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [.toggleSidebar, .sidebarTrackingSeparator] + Self.ids("new", "newChild", "delete") + [.space]
-            + Self.ids("up", "down", "outdent", "indent") + [.flexibleSpace] + Self.ids("reveal")
+            + Self.ids("up", "down", "outdent", "indent") + [.flexibleSpace] + Self.ids("tag", "mail") + [Self.shareItem] + Self.ids("importNotes", "reveal")
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .sidebarTrackingSeparator, .space, .flexibleSpace] + Self.toolItems.map(\.id)
+        [.toggleSidebar, .sidebarTrackingSeparator, .space, .flexibleSpace, Self.shareItem] + Self.toolItems.map(\.id)
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if id == Self.shareItem {
+            let share = NSMenuToolbarItem(itemIdentifier: id)
+            share.label = "Share"
+            share.toolTip = "Share the document with its images"
+            share.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Share")
+            share.menu = makeShareMenu()
+            share.showsIndicator = false
+            return share
+        }
         guard let spec = Self.toolItems.first(where: { $0.id == id }) else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
         item.label = spec.label
@@ -374,5 +798,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         item.target = self
         item.isBordered = true
         return item
+    }
+}
+
+/// Main window: catches ⌃⇥ / ⌃⇧⇥ before text views or tables use it.
+final class OutlinerWindow: NSWindow {
+    var onControlTab: (() -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 48,
+           event.modifierFlags.intersection([.control, .command, .option]) == .control,
+           let onControlTab {
+            onControlTab()
+            return
+        }
+        super.sendEvent(event)
     }
 }

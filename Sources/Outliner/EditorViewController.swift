@@ -62,6 +62,9 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
             guard let self else { return }
             self.delegate?.editorRequestsNavigatorFocus(self)
         }
+        tv.onInsertImages = { [weak self] sources, index in self?.insertImages(sources, at: index) }
+        tv.onChooseImages = { [weak self] in self?.chooseImages() }
+        tv.onRenameImage = { [weak self] name in self?.renameImage(name) }
         scrollView.documentView = tv
 
         statusLabel.font = .systemFont(ofSize: 11)
@@ -252,6 +255,229 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
         }
     }
 
+    // MARK: - Tags
+
+    /// Adds `#tag` to the tag line below the title (creating that line if needed).
+    func addTag(_ tag: String) {
+        guard node != nil, textView.isEditable else { NSSound.beep(); return }
+        let text = textView.string
+        guard !Tags.extract(from: text).contains(tag) else { return }
+        let ns = text as NSString
+        let titleLine = ns.lineRange(for: NSRange(location: 0, length: 0))
+        if NSMaxRange(titleLine) < ns.length {
+            var second = ns.lineRange(for: NSRange(location: NSMaxRange(titleLine), length: 0))
+            if second.length > 0, ns.character(at: NSMaxRange(second) - 1) == 10 { second.length -= 1 }
+            if Tags.isTagLine(ns.substring(with: second)) {
+                let end = NSRange(location: NSMaxRange(second), length: 0)
+                textView.replace(end, with: " #" + tag, select: NSRange(location: end.location + tag.utf16.count + 2, length: 0), name: "Add Tag")
+                saveNow()
+                return
+            }
+        }
+        let insertAt = NSMaxRange(titleLine)
+        let hasNewline = insertAt > 0 && ns.character(at: insertAt - 1) == 10
+        let insertion = (hasNewline ? "" : "\n") + "#" + tag + "\n"
+        textView.replace(NSRange(location: insertAt, length: 0), with: insertion,
+                         select: NSRange(location: insertAt + (insertion as NSString).length - 1, length: 0), name: "Add Tag")
+        saveNow()
+    }
+
+    func removeTag(_ tag: String) {
+        guard node != nil, textView.isEditable else { return }
+        let text = textView.string
+        let updated = Tags.replacing(tag, with: nil, in: text)
+        guard updated != text else { return }
+        let sel = textView.selectedRange()
+        textView.replace(NSRange(location: 0, length: (text as NSString).length), with: updated,
+                         select: NSRange(location: min(sel.location, (updated as NSString).length), length: 0), name: "Remove Tag")
+        saveNow()
+    }
+
+    /// Current tags of the open document (from the text, including unsaved edits).
+    var currentTags: Set<String> { node == nil ? [] : Tags.extract(from: textView.string) }
+
+    // MARK: - Images
+
+    private var imageWidth: CGFloat {
+        let available = textView.bounds.width - 2 * textView.textContainerInset.width
+            - 2 * (textView.textContainer?.lineFragmentPadding ?? 5)
+        return max(120, min(640, available))
+    }
+    private var lastLayoutWidth: CGFloat = 0
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        let width = textView.bounds.width
+        if abs(width - lastLayoutWidth) > 16, node != nil {
+            lastLayoutWidth = width
+            restyle(full: true)
+        }
+    }
+
+    func chooseImages() {
+        guard node != nil, let window = view.window else { NSSound.beep(); return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = true
+        panel.message = "Choose images to insert at the cursor."
+        panel.prompt = "Insert"
+        let index = textView.selectedRange().location
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK else { return }
+            self?.insertImages(panel.urls.map { .file($0) }, at: index)
+        }
+    }
+
+    /// Saves the images next to the document and inserts Markdown references at `index`.
+    func insertImages(_ sources: [ImageSource], at index: Int) {
+        guard let node, textView.isEditable else { NSSound.beep(); return }
+        let folder = node.containerURL
+        var inserted: [String] = []
+        var remaining = sources
+
+        func finish() {
+            guard !inserted.isEmpty else { return }
+            insertMarkdown(inserted.map(ImageRefs.markdown(for:)).joined(separator: "\n"), at: index)
+        }
+
+        func next() {
+            guard !remaining.isEmpty else { finish(); return }
+            let source = remaining.removeFirst()
+            resolve(source) { [weak self] resolved in
+                guard let self, let resolved else { next(); return }
+                self.askForName(suggested: resolved.name, ext: resolved.ext) { name in
+                    guard let name else { next(); return }
+                    let dest = ImageRefs.uniqueURL(in: folder, name: name, ext: resolved.ext)
+                    do {
+                        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                        switch resolved.content {
+                        case .file(let url): try FileManager.default.copyItem(at: url, to: dest)
+                        case .data(let data): try data.write(to: dest)
+                        }
+                        self.store?.didMutate?()
+                        inserted.append(dest.lastPathComponent)
+                    } catch {
+                        self.updateStatus(warning: "Could not save image: \(error.localizedDescription)")
+                    }
+                    next()
+                }
+            }
+        }
+        next()
+    }
+
+    private enum ResolvedContent { case file(URL), data(Data) }
+    private struct Resolved { let name: String; let ext: String; let content: ResolvedContent }
+
+    private func resolve(_ source: ImageSource, completion: @escaping (Resolved?) -> Void) {
+        switch source {
+        case .file(let url):
+            completion(Resolved(name: url.deletingPathExtension().lastPathComponent,
+                                ext: url.pathExtension.lowercased(), content: .file(url)))
+        case .data(let data, let ext):
+            completion(Resolved(name: Self.defaultImageName(), ext: ext, content: .data(data)))
+        case .promise(let receiver):
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("OutlinerDrop-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+            var delivered = false
+            receiver.receivePromisedFiles(atDestination: tmp, options: [:], operationQueue: .main) { url, error in
+                guard !delivered else { return }
+                delivered = true
+                if error != nil || !ImageRefs.isImageFile(url) { completion(nil); return }
+                completion(Resolved(name: url.deletingPathExtension().lastPathComponent,
+                                    ext: url.pathExtension.lowercased(), content: .file(url)))
+            }
+        }
+    }
+
+    private static func defaultImageName() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
+        return "Image \(f.string(from: Date()))"
+    }
+
+    private func askForName(suggested: String, ext: String, completion: @escaping (String?) -> Void) {
+        let clean = ImageRefs.sanitizeName(suggested).isEmpty ? "Image" : ImageRefs.sanitizeName(suggested)
+        guard Settings.askForImageName, let window = view.window else { completion(clean); return }
+        let alert = NSAlert()
+        alert.messageText = "Name the image"
+        alert.informativeText = "It is saved as a .\(ext) file next to this document."
+        let field = NSTextField(string: clean)
+        field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Insert")
+        alert.addButton(withTitle: "Skip")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Don’t ask again (change in Settings)"
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { response in
+            if alert.suppressionButton?.state == .on { Settings.askForImageName = false }
+            guard response == .alertFirstButtonReturn else { completion(nil); return }
+            let name = ImageRefs.sanitizeName(field.stringValue)
+            completion(name.isEmpty ? clean : name)
+        }
+    }
+
+    /// Inserts text on its own line(s) at `index`, undoably.
+    private func insertMarkdown(_ markdown: String, at rawIndex: Int) {
+        let ns = textView.string as NSString
+        var index = min(max(rawIndex, 0), ns.length)
+        // Never into the title line.
+        let titleEnd = (DocumentStore.firstLine(of: textView.string) as NSString).length
+        if index <= titleEnd { index = min(titleEnd + 1, ns.length) }
+        var text = markdown
+        if index > 0, ns.character(at: index - 1) != 10 { text = "\n" + text }
+        if index < ns.length, ns.character(at: index) != 10 { text += "\n" }
+        if index == ns.length, index > 0, ns.character(at: index - 1) != 10 { text = "\n" + markdown }
+        textView.replace(NSRange(location: index, length: 0), with: text,
+                         select: NSRange(location: index + (text as NSString).length, length: 0), name: "Insert Image")
+        view.window?.makeFirstResponder(textView)
+    }
+
+    func renameImage(_ oldName: String) {
+        guard let node, let window = view.window else { return }
+        let folder = node.containerURL
+        let ext = (oldName as NSString).pathExtension
+        let alert = NSAlert()
+        alert.messageText = "Rename image"
+        alert.informativeText = "Links to it in the documents of this folder are updated."
+        let field = NSTextField(string: (oldName as NSString).deletingPathExtension)
+        field.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            let base = ImageRefs.sanitizeName(field.stringValue)
+            guard !base.isEmpty else { return }
+            let newName = ext.isEmpty ? base : base + "." + ext
+            guard newName != oldName else { return }
+            let dest = folder.appendingPathComponent(newName)
+            if FileManager.default.fileExists(atPath: dest.path), newName.lowercased() != oldName.lowercased() {
+                self.updateStatus(warning: "An image named “\(newName)” already exists here.")
+                return
+            }
+            self.saveNow()
+            do {
+                try self.store?.renameImage(oldName, to: newName, in: folder)
+            } catch {
+                self.updateStatus(warning: "Could not rename image: \(error.localizedDescription)")
+                return
+            }
+            // Update this document undoably; other documents were updated on disk.
+            let text = self.textView.string
+            let updated = ImageRefs.renaming(oldName, to: newName, in: text)
+            if updated != text {
+                let sel = self.textView.selectedRange()
+                self.textView.replace(NSRange(location: 0, length: (text as NSString).length), with: updated,
+                                      select: NSRange(location: min(sel.location, (updated as NSString).length), length: 0),
+                                      name: "Rename Image")
+                self.saveNow()
+            }
+        }
+    }
+
     // MARK: - NSTextViewDelegate
 
     func textDidChange(_ notification: Notification) {
@@ -276,6 +502,8 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
         let sel = textView.selectedRange()
         guard NSMaxRange(sel) <= ns.length else { return }
         let reveal = ns.paragraphRange(for: sel)
+        styler.documentFolder = node?.containerURL
+        styler.maxImageWidth = imageWidth
         if full {
             styler.style(ts, reveal: reveal)
         } else if reveal != revealRange {

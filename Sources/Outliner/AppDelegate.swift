@@ -5,9 +5,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: SettingsWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.mainMenu = buildMainMenu()
         let controller = MainWindowController()
         mainWindow = controller
+        NSApp.mainMenu = buildMainMenu()
         controller.showWindow(nil)
         NSApp.activate()
     }
@@ -51,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         file.addItem(item("New Document", #selector(MainWindowController.newOutlineDocument(_:)), "n"))
         file.addItem(item("New Child Document", #selector(MainWindowController.newChildDocument(_:)), "+"))
         file.addItem(.separator())
+        file.addItem(item("Import from Apple Notes…", #selector(MainWindowController.importFromNotes(_:)), "i", [.command, .shift]))
+        file.addItem(.separator())
         file.addItem(item("Save", #selector(MainWindowController.saveOutlineDocument(_:)), "s"))
         file.addItem(item("Rename…", #selector(MainWindowController.renameOutlineDocument(_:)), ""))
         file.addItem(item("Reveal in Finder", #selector(MainWindowController.revealInFinder(_:)), "r", [.command, .shift]))
@@ -92,6 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         format.addItem(item("Strikethrough", #selector(MarkdownTextView.formatStrikethrough(_:)), "x", [.command, .shift]))
         format.addItem(item("Inline Code", #selector(MarkdownTextView.formatInlineCode(_:)), "c", [.command, .shift]))
         format.addItem(item("Link…", #selector(MarkdownTextView.formatLink(_:)), "k"))
+        format.addItem(item("Insert Image…", #selector(MarkdownTextView.insertImage(_:)), "i", [.command, .option]))
         format.addItem(.separator())
         format.addItem(item("Body Text", #selector(MarkdownTextView.formatHeading(_:)), "0", tag: 0))
         for level in 1...3 {
@@ -111,6 +114,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         outline.addItem(item("Move Out a Level   (⌘← in Navigator)", #selector(MainWindowController.moveDocumentLeft(_:)), ""))
         outline.addItem(item("Move In a Level   (⌘→ in Navigator)", #selector(MainWindowController.moveDocumentRight(_:)), ""))
         outline.addItem(.separator())
+        outline.addItem(item("Add Tag…", #selector(MainWindowController.addTag(_:)), "t", [.command, .shift]))
+        outline.addItem(item("Remove Tag…", #selector(MainWindowController.removeTag(_:)), ""))
+        outline.addItem(.separator())
+        outline.addItem(item("Copy Document", #selector(MainWindowController.copyDocument(_:)), "c", [.command, .control]))
+        outline.addItem(item("Paste Document", #selector(MainWindowController.pasteDocument(_:)), "v", [.command, .control]))
+        outline.addItem(item("Paste as Child Document", #selector(MainWindowController.pasteAsChildDocument(_:)), "v", [.command, .option]))
+        outline.addItem(item("Duplicate Document", #selector(MainWindowController.duplicateDocument(_:)), "d"))
+        outline.addItem(.separator())
+        outline.addItem(item("Send by Mail…", #selector(MainWindowController.mailDocument(_:)), "m", [.command, .shift]))
+        outline.addItem(item("Send as Attachments…", #selector(MainWindowController.mailDocumentAsAttachments(_:)), ""))
+        let shareItem = outline.addItem(withTitle: "Share", action: nil, keyEquivalent: "")
+        shareItem.submenu = mainWindow?.makeShareMenu() ?? NSMenu(title: "Share")
+        outline.addItem(.separator())
+        outline.addItem(item("Switch Navigator / Document", #selector(MainWindowController.switchFocus(_:)), "\t", [.control]))
         outline.addItem(item("Go to Navigator", #selector(MainWindowController.focusNavigator(_:)), "1", [.command, .option]))
         outline.addItem(item("Go to Document", #selector(MainWindowController.focusEditor(_:)), "2", [.command, .option]))
 

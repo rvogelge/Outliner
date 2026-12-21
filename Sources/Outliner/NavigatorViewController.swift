@@ -35,6 +35,56 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
     let outlineView = NavigatorOutlineView()
     private var suppressSelection = false
 
+    // MARK: - Tag filter
+
+    /// Selected tags; documents must carry all of them. Empty = whole tree.
+    private(set) var filterTags: Set<String> = []
+    private var visible: Set<ObjectIdentifier> = []
+    private var matching: Set<ObjectIdentifier> = []
+    private var expandedBeforeFilter: Set<String> = []
+    var isFiltering: Bool { !filterTags.isEmpty }
+
+    func setFilter(_ tags: Set<String>) {
+        guard tags != filterTags else { return }
+        let selectedPath = selectedNode?.pathComponents
+        if filterTags.isEmpty { expandedBeforeFilter = expandedPaths() }
+        filterTags = tags
+        if tags.isEmpty {
+            reload(expandedPaths: expandedBeforeFilter, select: selectedPath)
+        } else {
+            refilter(select: selectedPath)
+        }
+    }
+
+    /// Recomputes which documents are shown (after tags or the tree changed).
+    func refilter(select path: [String]? = nil) {
+        guard isFiltering, let root = store?.root else { return }
+        let keepPath = path ?? selectedNode?.pathComponents
+        matching = []
+        visible = []
+        for node in root.subtree where !node.isRoot && filterTags.allSatisfy({ Tags.matches(node.tags, $0) }) {
+            matching.insert(ObjectIdentifier(node))
+            var n: OutlineNode? = node
+            while let cur = n, !cur.isRoot {
+                visible.insert(ObjectIdentifier(cur))
+                n = cur.parent
+            }
+        }
+        suppressSelection = true
+        outlineView.reloadData()
+        outlineView.expandItem(nil, expandChildren: true)
+        suppressSelection = false
+        if let keepPath, let node = root.node(at: keepPath), visible.contains(ObjectIdentifier(node)) {
+            select(node)
+        }
+    }
+
+    func isMatching(_ node: OutlineNode) -> Bool { !isFiltering || matching.contains(ObjectIdentifier(node)) }
+
+    private func children(of node: OutlineNode) -> [OutlineNode] {
+        isFiltering ? node.children.filter { visible.contains(ObjectIdentifier($0)) } : node.children
+    }
+
     override func loadView() {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -58,6 +108,13 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
         let menu = NSMenu()
         menu.addItem(withTitle: "New Document", action: #selector(MainWindowController.newOutlineDocument(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "New Child Document", action: #selector(MainWindowController.newChildDocument(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Copy", action: #selector(MainWindowController.copyDocument(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Paste", action: #selector(MainWindowController.pasteDocument(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Paste as Child", action: #selector(MainWindowController.pasteAsChildDocument(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Duplicate", action: #selector(MainWindowController.duplicateDocument(_:)), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Send by Mail…", action: #selector(MainWindowController.mailDocument(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Rename", action: #selector(MainWindowController.renameOutlineDocument(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "Reveal in Finder", action: #selector(MainWindowController.revealInFinder(_:)), keyEquivalent: "")
@@ -127,6 +184,9 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
 
     func expandedPaths() -> Set<String> { Set(expandedNodes().map(\.pathKey)) }
 
+    /// Expansion to remember (the unfiltered tree's, while a tag filter is on).
+    var persistentExpandedPaths: Set<String> { isFiltering ? expandedBeforeFilter : expandedPaths() }
+
     /// Reload after an in-app change; the node objects are the same.
     func rebuild(expanded: [OutlineNode], select node: OutlineNode?) {
         let ids = Set(expanded.map(ObjectIdentifier.init))
@@ -141,6 +201,7 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
     }
 
     private func reload(isExpanded: (OutlineNode) -> Bool) {
+        if isFiltering { refilter(); return }
         suppressSelection = true
         defer { suppressSelection = false }
         outlineView.reloadData()
@@ -168,15 +229,16 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
 
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
         guard let store else { return 0 }
-        return ((item as? OutlineNode) ?? store.root).children.count
+        return children(of: (item as? OutlineNode) ?? store.root).count
     }
 
     func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
-        ((item as? OutlineNode) ?? store!.root).children[index]
+        children(of: (item as? OutlineNode) ?? store!.root)[index]
     }
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-        !((item as? OutlineNode)?.children.isEmpty ?? true)
+        guard let node = item as? OutlineNode else { return false }
+        return !children(of: node).isEmpty
     }
 
     // MARK: - Delegate
@@ -186,6 +248,7 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
         let id = NSUserInterfaceItemIdentifier("NodeCell")
         let cell = outlineView.makeView(withIdentifier: id, owner: self) as? NSTableCellView ?? makeCell(id)
         cell.textField?.stringValue = node.title
+        cell.textField?.textColor = isMatching(node) ? .labelColor : .tertiaryLabelColor
         let symbol: String
         if !node.hasFile { symbol = "folder" }
         else if node.children.isEmpty { symbol = "doc.text" }
@@ -226,11 +289,11 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
     }
 
     func outlineViewItemDidExpand(_ notification: Notification) {
-        if !suppressSelection { delegate?.navigatorExpansionChanged(self) }
+        if !suppressSelection && !isFiltering { delegate?.navigatorExpansionChanged(self) }
     }
 
     func outlineViewItemDidCollapse(_ notification: Notification) {
-        if !suppressSelection { delegate?.navigatorExpansionChanged(self) }
+        if !suppressSelection && !isFiltering { delegate?.navigatorExpansionChanged(self) }
     }
 
     // MARK: - Inline rename

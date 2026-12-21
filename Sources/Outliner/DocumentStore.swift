@@ -34,7 +34,7 @@ final class DocumentStore {
         loadChildren(of: root)
     }
 
-    private func loadChildren(of node: OutlineNode) {
+    func loadChildren(of node: OutlineNode) {
         let folder = node.childrenFolderURL
         let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
         guard let items = try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys,
@@ -64,6 +64,7 @@ final class DocumentStore {
         node.children = ordered.map { name in
             let child = OutlineNode(title: name)
             child.parent = node
+            if docs.contains(name) { child.tags = Tags.extract(from: read(child)) }
             if dirs.contains(name) { loadChildren(of: child) }
             return child
         }
@@ -152,7 +153,43 @@ final class DocumentStore {
     func write(_ text: String, to node: OutlineNode) throws {
         try fm.createDirectory(at: node.containerURL, withIntermediateDirectories: true)
         try text.write(to: node.fileURL, atomically: true, encoding: .utf8)
+        let tags = Tags.extract(from: text)
+        if tags != node.tags {
+            node.tags = tags
+            tagsChanged = true
+        }
         didMutate?()
+    }
+
+    // MARK: - Tags
+
+    /// Set when a write changed some document's tags; read with `consumeTagsChanged()`.
+    private var tagsChanged = false
+
+    func consumeTagsChanged() -> Bool {
+        defer { tagsChanged = false }
+        return tagsChanged
+    }
+
+    /// All tags with the number of documents that carry them, sorted by name.
+    func allTags() -> [(name: String, count: Int)] {
+        let docs = root.subtree.filter { !$0.isRoot && !$0.tags.isEmpty }
+        let names = Set(docs.flatMap(\.tags))
+        // Count what filtering by the tag shows, so nested tags (tag/sub) count for "tag" too.
+        return names.map { name in (name, docs.filter { Tags.matches($0.tags, name) }.count) }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// Renames (or with `new == nil` removes) a tag in every document. Returns the changed nodes.
+    @discardableResult
+    func replaceTag(_ old: String, with new: String?) -> [OutlineNode] {
+        var changed: [OutlineNode] = []
+        for node in root.subtree where Tags.matches(node.tags, old) {
+            let text = read(node)
+            let updated = Tags.replacing(old, with: new, in: text)
+            if updated != text, (try? write(updated, to: node)) != nil { changed.append(node) }
+        }
+        tagsChanged = true
+        return changed
     }
 
     /// Makes the first line of the file match the node's (file) title.
@@ -246,6 +283,7 @@ final class DocumentStore {
         node.parent = newParent
         newParent.children.insert(node, at: max(0, min(index, newParent.children.count)))
         if renamed { syncTitleLine(of: node) }
+        if hadFile { carryImages(of: node, from: oldParent.childrenFolderURL) }
         writeOrder(of: oldParent)
         writeOrder(of: newParent)
         removeFolderIfEmpty(oldParent)
@@ -254,11 +292,151 @@ final class DocumentStore {
 
     func delete(_ node: OutlineNode) throws {
         guard let parent = node.parent else { return }
+        let images = node.hasFile ? ImageRefs.localFiles(in: read(node)) : []
         if node.hasFile { try fm.trashItem(at: node.fileURL, resultingItemURL: nil) }
+        let folder = parent.childrenFolderURL
+        for name in Set(images) where !isImageReferenced(name, in: folder, except: nil) {
+            let url = folder.appendingPathComponent(name)
+            if fm.fileExists(atPath: url.path) { try? fm.trashItem(at: url, resultingItemURL: nil) }
+        }
         if node.hasFolder { try fm.trashItem(at: node.childrenFolderURL, resultingItemURL: nil) }
         parent.children.removeAll { $0 === node }
         writeOrder(of: parent)
         removeFolderIfEmpty(parent)
+        didMutate?()
+    }
+
+    // MARK: - Copying
+
+    /// Copies a document file (with its children folder and its images) into `parent`.
+    func copyDocument(from src: URL, to parent: OutlineNode, at index: Int) throws -> OutlineNode {
+        let srcDir = src.deletingLastPathComponent()
+        let baseTitle = src.deletingPathExtension().lastPathComponent
+        let srcFolder = srcDir.appendingPathComponent(baseTitle, isDirectory: true)
+        var isDir: ObjCBool = false
+        let hasFolder = fm.fileExists(atPath: srcFolder.path, isDirectory: &isDir) && isDir.boolValue
+        let hasFile = fm.fileExists(atPath: src.path)
+        guard hasFile || hasFolder else { throw CocoaError(.fileNoSuchFile) }
+
+        try ensureFolder(for: parent)
+        let title = uniqueTitle(Self.sanitize(baseTitle).isEmpty ? "Untitled" : Self.sanitize(baseTitle),
+                                in: parent, excluding: nil)
+        let dest = parent.childrenFolderURL
+
+        // Stage in a temporary folder first: copying a document into its own subtree must not recurse.
+        let stage = fm.temporaryDirectory.appendingPathComponent("outliner-copy-\(UUID().uuidString)")
+        try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stage) }
+        if hasFile { try fm.copyItem(at: src, to: stage.appendingPathComponent(title).appendingPathExtension("md")) }
+        if hasFolder { try fm.copyItem(at: srcFolder, to: stage.appendingPathComponent(title, isDirectory: true)) }
+        if hasFile {
+            try fm.moveItem(at: stage.appendingPathComponent(title).appendingPathExtension("md"),
+                            to: dest.appendingPathComponent(title).appendingPathExtension("md"))
+        }
+        if hasFolder {
+            try fm.moveItem(at: stage.appendingPathComponent(title, isDirectory: true),
+                            to: dest.appendingPathComponent(title, isDirectory: true))
+        }
+
+        let node = OutlineNode(title: title)
+        node.parent = parent
+        parent.children.insert(node, at: max(0, min(index, parent.children.count)))
+        loadChildren(of: node)
+        if hasFile {
+            if title != baseTitle { syncTitleLine(of: node) }
+            copyImages(of: node, from: srcDir)
+        }
+        writeOrder(of: parent)
+        didMutate?()
+        return node
+    }
+
+    /// New document from plain text (first line = title).
+    func createDocument(fromText text: String, in parent: OutlineNode, at index: Int) throws -> OutlineNode {
+        let title = Self.fileTitle(of: text)
+        let node = try createDocument(titled: title.isEmpty ? "Untitled" : title, in: parent, at: index)
+        let firstIsTitle = !title.isEmpty
+        let body = firstIsTitle
+            ? Self.replacingFirstLine(in: text, with: "# \(node.title)")
+            : "# \(node.title)\n\n" + text
+        try write(body.hasSuffix("\n") ? body : body + "\n", to: node)
+        return node
+    }
+
+    /// Copies images the node links to from `srcDir` into its folder (if not there yet).
+    private func copyImages(of node: OutlineNode, from srcDir: URL) {
+        let destDir = node.containerURL
+        guard srcDir.standardizedFileURL != destDir.standardizedFileURL else { return }
+        var text = read(node)
+        var changed = false
+        for name in Set(ImageRefs.localFiles(in: text)) {
+            let src = srcDir.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path) else { continue }
+            var dest = destDir.appendingPathComponent(name)
+            if fm.fileExists(atPath: dest.path) {
+                if fm.contentsEqual(atPath: src.path, andPath: dest.path) { continue }
+                dest = ImageRefs.uniqueURL(in: destDir, name: (name as NSString).deletingPathExtension,
+                                           ext: (name as NSString).pathExtension)
+            }
+            guard (try? fm.copyItem(at: src, to: dest)) != nil else { continue }
+            if dest.lastPathComponent != name {
+                text = ImageRefs.renaming(name, to: dest.lastPathComponent, in: text)
+                changed = true
+            }
+        }
+        if changed { try? write(text, to: node) }
+    }
+
+    // MARK: - Images next to documents
+
+    /// Does any document in `folder` (other than `except`) link to the image?
+    private func isImageReferenced(_ name: String, in folder: URL, except: URL?) -> Bool {
+        let docs = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        return docs.contains { url in
+            url.pathExtension.lowercased() == "md" && url.standardizedFileURL != except?.standardizedFileURL
+                && ImageRefs.localFiles(in: (try? String(contentsOf: url, encoding: .utf8)) ?? "").contains(name)
+        }
+    }
+
+    /// After a document moved folders: bring its images along (copy, and remove the
+    /// original when no other document there uses it). Renames clashing images.
+    private func carryImages(of node: OutlineNode, from oldFolder: URL) {
+        let newFolder = node.containerURL
+        guard oldFolder.standardizedFileURL != newFolder.standardizedFileURL else { return }
+        var text = read(node)
+        var changed = false
+        for name in Set(ImageRefs.localFiles(in: text)) {
+            let src = oldFolder.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path) else { continue }
+            var dest = newFolder.appendingPathComponent(name)
+            if fm.fileExists(atPath: dest.path) {
+                if fm.contentsEqual(atPath: src.path, andPath: dest.path) {
+                    if !isImageReferenced(name, in: oldFolder, except: nil) { try? fm.removeItem(at: src) }
+                    continue
+                }
+                let ext = (name as NSString).pathExtension
+                dest = ImageRefs.uniqueURL(in: newFolder, name: (name as NSString).deletingPathExtension, ext: ext)
+            }
+            do { try fm.copyItem(at: src, to: dest) } catch { continue }
+            if !isImageReferenced(name, in: oldFolder, except: nil) { try? fm.removeItem(at: src) }
+            if dest.lastPathComponent != name {
+                text = ImageRefs.renaming(name, to: dest.lastPathComponent, in: text)
+                changed = true
+            }
+        }
+        if changed { try? write(text, to: node) }
+        didMutate?()
+    }
+
+    /// Renames an image file and updates links in every document of the folder.
+    func renameImage(_ old: String, to new: String, in folder: URL) throws {
+        try safeMove(folder.appendingPathComponent(old), to: folder.appendingPathComponent(new))
+        let docs = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        for url in docs where url.pathExtension.lowercased() == "md" {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            let updated = ImageRefs.renaming(old, to: new, in: text)
+            if updated != text { try? updated.write(to: url, atomically: true, encoding: .utf8) }
+        }
         didMutate?()
     }
 

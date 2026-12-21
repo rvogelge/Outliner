@@ -29,6 +29,11 @@ enum Settings {
         set { defaults.set(Array(newValue), forKey: expandedKey) }
     }
 
+    static var askForImageName: Bool {
+        get { defaults.object(forKey: "AskForImageName") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "AskForImageName") }
+    }
+
     private static let selectedKey = "LastSelectedPath"
     static var lastSelectedPath: [String]? {
         get { defaults.stringArray(forKey: selectedKey) }
@@ -41,7 +46,7 @@ final class SettingsWindowController: NSWindowController {
     private let pathControl = NSPathControl()
 
     init() {
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 150),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 190),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Settings"
         super.init(window: window)
@@ -64,7 +69,10 @@ final class SettingsWindowController: NSWindowController {
         let row = NSStackView(views: [label, pathControl, choose])
         row.spacing = 8
         let buttons = NSStackView(views: [NSView(), reveal])
-        let stack = NSStackView(views: [row, hint, buttons])
+        let askName = NSButton(checkboxWithTitle: "Ask for a name when adding an image",
+                               target: self, action: #selector(toggleAskName(_:)))
+        askName.state = Settings.askForImageName ? .on : .off
+        let stack = NSStackView(views: [row, hint, askName, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
@@ -104,6 +112,10 @@ final class SettingsWindowController: NSWindowController {
             Settings.rootURL = url
             self?.pathControl.url = url
         }
+    }
+
+    @objc private func toggleAskName(_ sender: NSButton) {
+        Settings.askForImageName = sender.state == .on
     }
 
     @objc private func reveal(_ sender: Any?) {

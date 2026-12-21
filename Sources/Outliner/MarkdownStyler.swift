@@ -7,6 +7,9 @@ import AppKit
 /// Markdown, so hovering a formatted word shows the word with its formatting.
 final class MarkdownStyler {
     var baseSize: CGFloat = 14
+    /// Folder of the current document, for resolving image links.
+    var documentFolder: URL?
+    var maxImageWidth: CGFloat = 480
 
     private static let hiddenFont = NSFont.systemFont(ofSize: 0.01)
 
@@ -27,7 +30,7 @@ final class MarkdownStyler {
     private let italicStar = rx(#"(?<![*\\])\*(?![\s*])(.+?)(?<![\s*\\])\*(?!\*)"#)
     private let italicUnder = rx(#"(?<![\w_\\])_(?![\s_])(.+?)(?<![\s_\\])_(?![\w_])"#)
     private let strike = rx(#"~~(?=\S)(.+?)(?<=\S)~~"#)
-    private let link = rx(#"\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#)
+    private let link = rx(#"(?<!!)\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#)
 
     // MARK: Fonts & colors
 
@@ -210,6 +213,8 @@ final class MarkdownStyler {
             span(ts, ns, m.range, open: 2, close: 2, revealed: revealed,
                  attributes: [.strikethroughStyle: NSUnderlineStyle.single.rawValue])
         }
+        styleImages(ts, ns, lineRange: lineRange, revealed: revealed, excluded: codeRanges)
+        if lineRange.location > 0 { styleTags(ts, ns, lineRange: lineRange) }
         for m in link.matches(in: s, range: lineRange) where free(m.range) {
             let text = m.range(at: 1)
             let close = NSMaxRange(m.range) - NSMaxRange(text)
@@ -217,6 +222,53 @@ final class MarkdownStyler {
                  attributes: [.foregroundColor: NSColor.linkColor,
                               .underlineStyle: NSUnderlineStyle.single.rawValue])
         }
+    }
+
+    // MARK: Tags
+
+    private static let tagBackground = NSColor(name: nil) { appearance in
+        NSColor.controlAccentColor.withAlphaComponent(appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? 0.25 : 0.12)
+    }
+
+    private func styleTags(_ ts: NSTextStorage, _ ns: NSString, lineRange: NSRange) {
+        // Tags are found per document; check this line (as a non-title line).
+        let line = ns.substring(with: lineRange)
+        for r in Tags.matches(in: "x\n" + line) {
+            let range = NSRange(location: lineRange.location + r.location - 2, length: r.length)
+            ts.addAttributes([.foregroundColor: NSColor.controlAccentColor, .backgroundColor: Self.tagBackground], range: range)
+        }
+    }
+
+    // MARK: Images
+
+    private func styleImages(_ ts: NSTextStorage, _ ns: NSString, lineRange: NSRange, revealed: Bool, excluded: [NSRange]) {
+        var extraHeight: CGFloat = 0
+        for m in ImageRefs.regex.matches(in: ns as String, range: lineRange)
+        where !excluded.contains(where: { NSIntersectionRange($0, m.range).length > 0 }) {
+            let raw = ns.substring(with: m.range)
+            let link = ns.substring(with: m.range(at: 2))
+            guard let name = ImageRefs.localName(link), let folder = documentFolder,
+                  let image = ImageCache.shared.image(at: folder.appendingPathComponent(name)),
+                  image.size.width > 0, image.size.height > 0 else {
+                ts.addAttributes([.foregroundColor: NSColor.secondaryLabelColor,
+                                  .toolTip: raw + "  (image not found)"], range: m.range)
+                continue
+            }
+            let width = min(image.size.width, maxImageWidth)
+            let size = NSSize(width: width, height: image.size.height * width / image.size.width)
+            extraHeight += size.height + 8
+            ts.addAttributes([.outlinerImage: InlineImage(image: image, size: size), .toolTip: raw], range: m.range)
+            if revealed {
+                ts.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: m.range)
+            } else {
+                ts.addAttributes([.font: Self.hiddenFont, .foregroundColor: NSColor.clear], range: m.range)
+            }
+        }
+        guard extraHeight > 0 else { return }
+        let current = ts.attribute(.paragraphStyle, at: lineRange.location, effectiveRange: nil) as? NSParagraphStyle ?? bodyParagraph
+        let p = current.mutableCopy() as! NSMutableParagraphStyle
+        p.paragraphSpacing += extraHeight + 4
+        ts.addAttribute(.paragraphStyle, value: p, range: lineRange)
     }
 
     // MARK: Helpers
