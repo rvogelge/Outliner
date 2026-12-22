@@ -132,7 +132,30 @@ enum NotesImporter {
     // MARK: Fetching notes
 
     private static let fetchScript = #"""
+    ObjC.import('Foundation');
+    let imageFolder = '', imageCount = 0;
+    const extensions = { jpeg: 'jpg', jpg: 'jpg', png: 'png', gif: 'gif', heic: 'heic', heif: 'heic',
+                         tiff: 'tiff', webp: 'webp', bmp: 'bmp', 'svg+xml': 'svg' };
+    // Writes each embedded (base64) image to the image folder and points its <img> there.
+    function saveImages(body, attachmentNames) {
+      if (body.indexOf('src="data:image/') < 0) return body.replace(/<img[^>]*>/gi, '<img>');
+      let names = [];
+      try { names = attachmentNames() || []; } catch (e) {}
+      let n = 0;
+      return body.replace(/<img\b[^>]*?src="data:image\/([a-zA-Z0-9.+-]+);base64,([^"]*)"[^>]*>/gi, (all, type, b64) => {
+        const name = names[n++] || '';
+        const ext = extensions[type.toLowerCase()] || type.toLowerCase();
+        const path = imageFolder + '/' + (++imageCount) + '.' + ext;
+        const data = $.NSData.alloc.initWithBase64EncodedStringOptions($(b64.replace(/\s+/g, '')), 1);
+        if (data.isNil() || !data.writeToFileAtomically($(path), true)) return '<img>';
+        const url = $.NSURL.fileURLWithPath($(path)).absoluteString.js;
+        const label = String(name).replace(/\.[^.]*$/, '').replace(/[&"<>]/g, '');
+        return '<img src="' + url + '" data-name="' + label + '">';
+      }).replace(/<img(?![^>]*src="file:)[^>]*>/gi, '<img>');
+    }
+
     function run(argv) {
+      imageFolder = argv.shift();
       const N = Application('Notes');
       const byId = {};
       function walk(f) { byId[f.id()] = f; try { f.folders().forEach(walk); } catch (e) {} }
@@ -157,21 +180,28 @@ enum NotesImporter {
               item.locked = n.passwordProtected();
               item.created = n.creationDate();
               item.modified = n.modificationDate();
-              if (!item.locked) item.body = n.body();
+              if (!item.locked) item.body = saveImages(n.body(), () => n.attachments.name());
             } catch (e2) { item.locked = true; }
             items.push(item);
           });
         }
-        items.forEach(it => { it.body = (it.body || '').replace(/<img[^>]*>/gi, '<img>'); });
+        items.forEach((it, i) => { it.body = saveImages(it.body || '', () => notes[i].attachments.name()); });
         res[id] = items;
       });
       return JSON.stringify(res);
     }
     """#
 
+    /// Where the fetch script saves the notes' images until `write` moves them into the outline.
+    private static var imageFolder: URL?
+
     static func fetchNotes(folderIDs: [String]) throws -> [String: [ImportedNote]] {
         guard !folderIDs.isEmpty else { return [:] }
-        let data = try runJXA(fetchScript, arguments: folderIDs)
+        removeImageFolder()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("outliner-notes-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        imageFolder = folder
+        let data = try runJXA(fetchScript, arguments: [folder.path] + folderIDs)
         let decoder = JSONDecoder()
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -189,6 +219,7 @@ enum NotesImporter {
         var folders = 0
         var notes = 0
         var skippedLocked = 0
+        var images = 0
         var firstCreated: OutlineNode?
     }
 
@@ -212,7 +243,8 @@ enum NotesImporter {
             for note in notes[folder.id] ?? [] {
                 if note.locked { summary.skippedLocked += 1; continue }
                 let node = try store.createDocument(titled: title(note.name), in: folderNode, at: folderNode.children.count)
-                let body = HTMLToMarkdown.convertNote(note.body, title: note.name)
+                let body = placeImages(in: HTMLToMarkdown.convertNote(note.body, title: note.name),
+                                       folder: node.containerURL, noteTitle: node.title, count: &summary.images)
                 try store.write("# \(node.title)\n\n\(body)\n", to: node)
                 var attrs: [FileAttributeKey: Any] = [:]
                 if let c = note.created { attrs[.creationDate] = c }
@@ -223,13 +255,66 @@ enum NotesImporter {
             for c in folder.children { try add(c, under: folderNode) }
         }
 
+        defer { removeImageFolder() }
         for account in accounts { try add(account, under: target) }
         return summary
+    }
+
+    /// Moves the images a note links to (as file URLs in the temporary folder) next to
+    /// its document and links them by name: `![IMG_2244](IMG_2244.jpg)`.
+    private static func placeImages(in markdown: String, folder: URL, noteTitle: String, count: inout Int) -> String {
+        let ns = markdown as NSString
+        var result = markdown
+        let matches = ImageRefs.regex.matches(in: markdown, range: NSRange(location: 0, length: ns.length))
+        for m in matches.reversed() {
+            guard let source = URL(string: ns.substring(with: m.range(at: 2))), source.isFileURL,
+                  let temp = imageFolder, source.path.hasPrefix(temp.path) else { continue }
+            let alt = ns.substring(with: m.range(at: 1))
+            let base = ImageRefs.sanitizeName(alt.isEmpty || alt == "image" ? noteTitle : alt)
+            let target = ImageRefs.uniqueURL(in: folder, name: base.isEmpty ? "image" : base, ext: source.pathExtension)
+            let replacement: String
+            if (try? FileManager.default.moveItem(at: source, to: target)) != nil {
+                replacement = ImageRefs.markdown(for: target.lastPathComponent)
+                count += 1
+            } else {
+                replacement = "*[image]*"
+            }
+            result = (result as NSString).replacingCharacters(in: m.range, with: replacement)
+        }
+        return result
+    }
+
+    private static func removeImageFolder() {
+        if let imageFolder { try? FileManager.default.removeItem(at: imageFolder) }
+        imageFolder = nil
     }
 
     private static func title(_ raw: String) -> String {
         let t = DocumentStore.sanitize(raw)
         return t.isEmpty ? "Untitled" : t
+    }
+
+    // MARK: Exporting
+
+    private static let createScript = #"""
+    ObjC.import('Foundation');
+    function run(argv) {
+      const html = $.NSString.stringWithContentsOfFileEncodingError($(argv[0]), $.NSUTF8StringEncoding, null).js;
+      const N = Application('Notes');
+      const note = N.Note({ body: html });
+      N.defaultAccount().defaultFolder().notes.push(note);
+      N.activate();
+      try { N.show(note); } catch (e) {}
+      return '';
+    }
+    """#
+
+    /// Creates a note (in the default Notes folder) from HTML, images embedded as data URLs.
+    static func createNote(html: String) throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("outliner-note-\(UUID().uuidString).html")
+        try html.write(to: file, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: file) }
+        _ = try runJXA(createScript, arguments: [file.path])
     }
 
     // MARK: osascript

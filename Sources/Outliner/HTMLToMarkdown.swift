@@ -72,6 +72,15 @@ private struct Converter {
     private static let token = try! NSRegularExpression(
         pattern: #"<!--[\s\S]*?-->|<(/?)([a-zA-Z][a-zA-Z0-9]*)([^>]*?)/?>|[^<]+|<"#)
     private static let href = try! NSRegularExpression(pattern: #"href\s*=\s*(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive)
+    private static let src = try! NSRegularExpression(pattern: #"\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive)
+    private static let dataName = try! NSRegularExpression(pattern: #"data-name\s*=\s*(?:"([^"]*)"|'([^']*)')"#, options: .caseInsensitive)
+
+    private static func attribute(_ rx: NSRegularExpression, in attrs: String) -> String? {
+        let ns = attrs as NSString
+        guard let m = rx.firstMatch(in: attrs, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let r = m.range(at: 1).location != NSNotFound ? m.range(at: 1) : m.range(at: 2)
+        return HTMLToMarkdown.decodeEntities(ns.substring(with: r))
+    }
 
     mutating func run(_ html: String) {
         let ns = html as NSString
@@ -169,7 +178,22 @@ private struct Converter {
             }
             inline.append((tag, "", line.count, lineID, url))
         case "img":
-            line += "*[image]*"
+            // Images saved by the Notes importer arrive as file URLs; the importer
+            // later moves them next to the document and rewrites the link.
+            if let url = Self.attribute(Self.src, in: attrs), url.hasPrefix("file:") {
+                let alt = (Self.attribute(Self.dataName, in: attrs) ?? "image")
+                    .replacingOccurrences(of: "[", with: "").replacingOccurrences(of: "]", with: "")
+                let image = "![\(alt)](\(url))"
+                if inCell {
+                    line += image
+                } else {
+                    flush()
+                    lines.append(String(repeating: "> ", count: quoteDepth) + image)
+                    lineID += 1
+                }
+            } else {
+                line += "*[image]*"
+            }
         case "hr":
             flush()
             lines.append("---")

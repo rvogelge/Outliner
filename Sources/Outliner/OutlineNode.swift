@@ -11,6 +11,8 @@ final class OutlineNode: NSObject {
     var children: [OutlineNode] = []
     /// Hashtags found in the document (lower-cased).
     var tags: Set<String> = []
+    /// Document text folded for searching (lower-case, without accents).
+    var searchText: String = ""
 
     /// Only set for the invisible root node.
     private let rootFolder: URL?

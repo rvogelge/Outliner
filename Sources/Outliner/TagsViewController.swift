@@ -44,6 +44,8 @@ final class TagsViewController: NSViewController, NSTableViewDataSource, NSTable
         menu.addItem(withTitle: "Rename Tag…", action: #selector(renameClicked(_:)), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Delete Tag…", action: #selector(deleteClicked(_:)), keyEquivalent: "").target = self
         table.menu = menu
+        table.applyInterfaceDesign()
+        NotificationCenter.default.addObserver(self, selector: #selector(designChanged), name: .interfaceDesignChanged, object: nil)
 
         let scroll = NSScrollView()
         scroll.documentView = table
@@ -120,10 +122,11 @@ final class TagsViewController: NSViewController, NSTableViewDataSource, NSTable
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("TagCell")
         let cell = tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView ?? {
-            let c = NSTableCellView()
+            let c = ThemedCellView()
             c.identifier = id
+            c.normalTint = .controlAccentColor
+            c.modernTint = Theme.accent
             let image = NSImageView(image: NSImage(systemSymbolName: "number", accessibilityDescription: nil)!)
-            image.contentTintColor = .controlAccentColor
             let text = NSTextField(labelWithString: "")
             text.lineBreakMode = .byTruncatingTail
             let count = NSTextField(labelWithString: "")
@@ -153,7 +156,12 @@ final class TagsViewController: NSViewController, NSTableViewDataSource, NSTable
         return cell
     }
 
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { ThemedRowView() }
+
+    @objc private func designChanged() { table.applyInterfaceDesign() }
+
     func tableViewSelectionDidChange(_ notification: Notification) {
+        table.applyInterfaceDesign()
         if !updating { selectionChanged() }
     }
 
@@ -175,6 +183,8 @@ final class TagsViewController: NSViewController, NSTableViewDataSource, NSTable
 
 private final class TagsTableView: NSTableView {
     var onEscape: (() -> Void)?
+    override func becomeFirstResponder() -> Bool { defer { applyInterfaceDesign() }; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { defer { applyInterfaceDesign() }; return super.resignFirstResponder() }
     override func cancelOperation(_ sender: Any?) { onEscape?() }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { onEscape?() } else { super.keyDown(with: event) }
@@ -206,7 +216,17 @@ final class SidebarViewController: NSViewController, NSSplitViewDelegate {
         split.setHoldingPriority(.defaultLow, forSubviewAt: 0)
         split.setHoldingPriority(.defaultHigh, forSubviewAt: 1)
         split.autosaveName = "OutlinerSidebarSplit"
-        view = split
+        // Paints the Modern design's gradient behind both lists (Classic: transparent).
+        let background = ThemedBackgroundView(kind: .sidebar)
+        split.translatesAutoresizingMaskIntoConstraints = false
+        background.addSubview(split)
+        NSLayoutConstraint.activate([
+            split.topAnchor.constraint(equalTo: background.topAnchor),
+            split.bottomAnchor.constraint(equalTo: background.bottomAnchor),
+            split.leadingAnchor.constraint(equalTo: background.leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: background.trailingAnchor),
+        ])
+        view = background
         view.frame = NSRect(x: 0, y: 0, width: 240, height: 600)
         DispatchQueue.main.async {
             if UserDefaults.standard.object(forKey: "NSSplitView Subview Frames OutlinerSidebarSplit") == nil {

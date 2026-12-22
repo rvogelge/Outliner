@@ -1,7 +1,12 @@
-// Draws the app icon and writes Resources/AppIcon.icns (run via scripts/build-app.sh).
+// Writes the app icon (an .icns) from Resources/AppIcon.png (run via scripts/build-app.sh).
+// The source fills its square; it is drawn at the macOS icon grid size (824 of 1024)
+// with a soft shadow, so it matches other icons in the Dock and Finder.
+//   swift scripts/make-icon.swift <source.png> <out.icns>
 import AppKit
 
-let out = CommandLine.arguments[1]
+let source = CommandLine.arguments[1]
+let out = CommandLine.arguments[2]
+guard let image = NSImage(contentsOfFile: source) else { fatalError("Cannot read \(source)") }
 let iconset = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("AppIcon.iconset")
 try? FileManager.default.removeItem(at: iconset)
 try! FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
@@ -12,36 +17,28 @@ func draw(_ px: Int) -> Data {
                                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSGraphicsContext.current?.imageInterpolation = .high
     let s = CGFloat(px)
-    let inset = s * 0.09
-    let rect = NSRect(x: inset, y: inset, width: s - 2 * inset, height: s - 2 * inset)
-    let bg = NSBezierPath(roundedRect: rect, xRadius: s * 0.19, yRadius: s * 0.19)
-    NSGradient(starting: NSColor(calibratedRed: 0.25, green: 0.47, blue: 0.95, alpha: 1),
-               ending: NSColor(calibratedRed: 0.13, green: 0.27, blue: 0.70, alpha: 1))!.draw(in: bg, angle: -90)
-    NSColor.white.setFill()
-    // Outline rows: bullet + bar, indented like a tree.
-    let rows: [(CGFloat, CGFloat)] = [(0, 0.52), (1, 0.40), (1, 0.32), (0, 0.46), (1, 0.36)]
-    let rowH = rect.height / 7.2
-    for (i, (level, len)) in rows.enumerated() {
-        let y = rect.maxY - rowH * (CGFloat(i) + 1.55)
-        let x = rect.minX + rect.width * (0.16 + level * 0.13)
-        let d = rowH * 0.42
-        NSBezierPath(ovalIn: NSRect(x: x, y: y + (rowH * 0.5 - d) / 2, width: d, height: d)).fill()
-        let bar = NSRect(x: x + d * 1.6, y: y + rowH * 0.1, width: rect.width * len, height: rowH * 0.3)
-        NSColor.white.withAlphaComponent(level == 0 ? 1 : 0.8).setFill()
-        NSBezierPath(roundedRect: bar, xRadius: bar.height / 2, yRadius: bar.height / 2).fill()
-        NSColor.white.setFill()
-    }
+    let body = s * 824 / 1024
+    let rect = NSRect(x: (s - body) / 2, y: (s - body) / 2 + s * 0.008, width: body, height: body)
+    let shadow = NSShadow()
+    shadow.shadowColor = NSColor.black.withAlphaComponent(0.3)
+    shadow.shadowOffset = NSSize(width: 0, height: -s * 0.01)
+    shadow.shadowBlurRadius = s * 0.02
+    shadow.set()
+    image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
     NSGraphicsContext.restoreGraphicsState()
     return rep.representation(using: .png, properties: [:])!
 }
 
-for base in [16, 32, 128, 256, 512] {
-    try! draw(base).write(to: iconset.appendingPathComponent("icon_\(base)x\(base).png"))
-    try! draw(base * 2).write(to: iconset.appendingPathComponent("icon_\(base)x\(base)@2x.png"))
+for size in [16, 32, 128, 256, 512] {
+    try! draw(size).write(to: iconset.appendingPathComponent("icon_\(size)x\(size).png"))
+    try! draw(size * 2).write(to: iconset.appendingPathComponent("icon_\(size)x\(size)@2x.png"))
 }
-let p = Process()
-p.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-p.arguments = ["-c", "icns", iconset.path, "-o", out]
-try! p.run()
-p.waitUntilExit()
+let task = Process()
+task.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+task.arguments = ["-c", "icns", iconset.path, "-o", out]
+try! task.run()
+task.waitUntilExit()
+precondition(task.terminationStatus == 0, "iconutil failed")
+print("Wrote \(out)")

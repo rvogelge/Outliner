@@ -64,7 +64,11 @@ final class DocumentStore {
         node.children = ordered.map { name in
             let child = OutlineNode(title: name)
             child.parent = node
-            if docs.contains(name) { child.tags = Tags.extract(from: read(child)) }
+            if docs.contains(name) {
+                let text = read(child)
+                child.tags = Tags.extract(from: text)
+                child.searchText = Self.fold(text)
+            }
             if dirs.contains(name) { loadChildren(of: child) }
             return child
         }
@@ -110,6 +114,11 @@ final class DocumentStore {
         return t.trimmingCharacters(in: .whitespaces)
     }
 
+    /// Case- and accent-insensitive form for searching.
+    static func fold(_ s: String) -> String {
+        s.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+    }
+
     static func firstLine(of text: String) -> String {
         String(text.prefix { !$0.isNewline })
     }
@@ -123,6 +132,17 @@ final class DocumentStore {
 
     static func fileTitle(of text: String) -> String {
         sanitize(title(fromFirstLine: firstLine(of: text)))
+    }
+
+    /// Sets the title line: replaces the first line if it is a heading, otherwise puts the
+    /// title above the existing text (so a first paragraph is never lost).
+    static func withTitleLine(_ text: String, title: String) -> String {
+        let first = firstLine(of: text).trimmingCharacters(in: .whitespaces)
+        let isHeading = first.hasPrefix("#") && (first.drop { $0 == "#" }.first.map { $0 == " " } ?? true)
+        if isHeading || first.isEmpty && text.isEmpty {
+            return replacingFirstLine(in: text, with: "# \(title)")
+        }
+        return "# \(title)\n\n" + text
     }
 
     static func replacingFirstLine(in text: String, with line: String) -> String {
@@ -153,6 +173,7 @@ final class DocumentStore {
     func write(_ text: String, to node: OutlineNode) throws {
         try fm.createDirectory(at: node.containerURL, withIntermediateDirectories: true)
         try text.write(to: node.fileURL, atomically: true, encoding: .utf8)
+        node.searchText = Self.fold(text)
         let tags = Tags.extract(from: text)
         if tags != node.tags {
             node.tags = tags
@@ -201,7 +222,7 @@ final class DocumentStore {
     private func syncTitleLine(fileURL: URL, title: String) {
         guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
         guard Self.fileTitle(of: text) != title else { return }
-        let updated = Self.replacingFirstLine(in: text, with: "# \(title)")
+        let updated = Self.withTitleLine(text, title: title)
         try? updated.write(to: fileURL, atomically: true, encoding: .utf8)
         didMutate?()
     }
@@ -349,6 +370,61 @@ final class DocumentStore {
         writeOrder(of: parent)
         didMutate?()
         return node
+    }
+
+    // MARK: - Importing Markdown files
+
+    /// Imports a .md file (with its same-named children folder and linked images) or a folder.
+    func importMarkdown(from url: URL, to parent: OutlineNode, at index: Int) throws -> OutlineNode {
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { throw CocoaError(.fileNoSuchFile) }
+        let node = isDir.boolValue
+            ? try importFolder(url, to: parent, at: index)
+            : try copyDocument(from: url, to: parent, at: index)
+        for n in node.subtree where n.hasFile { normalizeImported(n) }
+        return node
+    }
+
+    /// A plain folder: it becomes a document, its .md files and sub-folders its children.
+    private func importFolder(_ folder: URL, to parent: OutlineNode, at index: Int) throws -> OutlineNode {
+        let node = try createDocument(titled: Self.sanitize(folder.lastPathComponent).isEmpty ? "Untitled"
+                                      : Self.sanitize(folder.lastPathComponent), in: parent, at: index)
+        let items = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
+                                                 options: [.skipsHiddenFiles])) ?? []
+        let docs = items.filter { $0.pathExtension.lowercased() == "md" }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        let docNames = Set(docs.map { $0.deletingPathExtension().lastPathComponent })
+        let dirs = items.filter {
+            let v = try? $0.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+            return v?.isDirectory == true && v?.isPackage != true && !docNames.contains($0.lastPathComponent)
+        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        var i = 0
+        for doc in docs { _ = try copyDocument(from: doc, to: node, at: i); i += 1 }
+        for dir in dirs where containsMarkdown(dir) { _ = try importFolder(dir, to: node, at: i); i += 1 }
+        return node
+    }
+
+    private func containsMarkdown(_ dir: URL) -> Bool {
+        guard let e = fm.enumerator(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return false }
+        return e.contains { ($0 as? URL)?.pathExtension.lowercased() == "md" }
+    }
+
+    /// Makes an imported file follow the rules: UTF-8, first line "# Title", file named after it.
+    /// A leading "# Heading" wins as the title; otherwise the file name is used.
+    private func normalizeImported(_ node: OutlineNode) {
+        var text = read(node)
+        if text.isEmpty, let data = try? Data(contentsOf: node.fileURL), !data.isEmpty {
+            var used: String.Encoding = .isoLatin1
+            text = (try? String(contentsOf: node.fileURL, usedEncoding: &used))
+                ?? String(data: data, encoding: .isoLatin1) ?? ""
+            try? write(text, to: node)
+        }
+        let first = Self.firstLine(of: text).trimmingCharacters(in: .whitespaces)
+        if first.hasPrefix("# ") {
+            let heading = Self.fileTitle(of: text)
+            if !heading.isEmpty, heading != node.title { _ = try? rename(node, to: heading, uniquify: true) }
+        }
+        syncTitleLine(of: node)
     }
 
     /// New document from plain text (first line = title).

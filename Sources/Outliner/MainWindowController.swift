@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate, NSMenuItemValidation, NSToolbarItemValidation,
                                   NavigatorDelegate, EditorDelegate, TagsDelegate {
@@ -66,6 +67,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         store.didMutate = { [weak self] in self?.ignoreFileEventsUntil = Date().addingTimeInterval(1.5) }
         navigator.store = store
         editor.store = store
+        installManualIfNeeded()
         tagsPanel.clearSelection(nil)
         navigator.setFilter([])
         navigator.reload(expandedPaths: Settings.expandedPaths, select: Settings.lastSelectedPath)
@@ -426,7 +428,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     // Share: each target gets content it can show the images with.
 
     private enum ShareTarget: Equatable {
-        case mail, messages, airDrop, savePDF, more
+        case mail, messages, notes, airDrop, savePDF, more
         case service(String)   // other share extensions (Notes, …) by title
     }
 
@@ -449,11 +451,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let mail = NSSharingService(named: .composeEmail)
         let messages = NSSharingService(named: .composeMessage)
         let airDrop = NSSharingService(named: .sendViaAirDrop)
+        let notes = NSSharingService(named: Self.notesService)
         add("Mail (images inline)", "envelope", mail?.image, .mail)
         add("Messages (text + images)", "message", messages?.image, .messages)
+        add("Notes (images inline)", "note.text", notes?.image, .notes)
         add("AirDrop (PDF)", "airplayaudio", airDrop?.image, .airDrop)
 
-        let known = Set([mail?.title, messages?.title, airDrop?.title].compactMap { $0 })
+        let known = Set([mail?.title, messages?.title, airDrop?.title, notes?.title].compactMap { $0 })
         let probe: [Any] = [NSAttributedString(string: "Outliner")]
         let others = NSSharingService.sharingServices(forItems: probe).filter { !known.contains($0.title) }
         if !others.isEmpty {
@@ -475,14 +479,23 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             case .messages:
                 let items: [Any] = [Exporter.plainTextWithoutImages(node, store: store)] + Exporter.imageFiles(node, store: store)
                 perform(.composeMessage, items: items, subject: node.title)
+            case .notes:
+                let html = Exporter.notesHTML(node, store: store)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    do { try NotesImporter.createNote(html: html) } catch {
+                        DispatchQueue.main.async { self?.present(error) }
+                    }
+                }
             case .airDrop:
                 perform(.sendViaAirDrop, items: [try Exporter.pdf(node, store: store)], subject: node.title)
             case .service(let title):
+                // Rich text drops its pictures here, so the image files go along as items.
                 let rich = Exporter.richText(node, store: store)
+                let items: [Any] = [rich] + Exporter.imageFiles(node, store: store)
                 guard let service = NSSharingService.sharingServices(forItems: [rich]).first(where: { $0.title == title })
                 else { NSSound.beep(); return }
                 service.subject = node.title
-                service.perform(withItems: [rich])
+                service.perform(withItems: service.canPerform(withItems: items) ? items : [rich])
             case .savePDF:
                 savePDF(node)
             case .more:
@@ -497,6 +510,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             present(error)
         }
     }
+
+    private static let notesService = NSSharingService.Name("com.apple.Notes.SharingExtension")
 
     private func perform(_ name: NSSharingService.Name, items: [Any], subject: String) {
         guard let service = NSSharingService(named: name), service.canPerform(withItems: items) else {
@@ -526,6 +541,116 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let menu = NSMenu(title: "Share")
         menu.delegate = self
         return menu
+    }
+
+    // MARK: - Manual
+
+    private static let manualTitle = "Outliner Manual"
+
+    /// The manual bundled in the app (Contents/Resources/Manual/Outliner Manual.md + its chapter folder).
+    private var bundledManual: URL? {
+        let url = Bundle.main.resourceURL?.appendingPathComponent("Manual/\(Self.manualTitle).md")
+        return url.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+    }
+
+    /// Puts the manual at the top of a root folder the first time Outliner opens it.
+    private func installManualIfNeeded() {
+        let root = store.root.childrenFolderURL
+        guard !Settings.manualInstalled(in: root), let manual = bundledManual else { return }
+        if store.root.children.contains(where: { $0.title == Self.manualTitle }) == false {
+            _ = try? store.copyDocument(from: manual, to: store.root, at: 0)
+        }
+        Settings.setManualInstalled(in: root)
+    }
+
+    /// Help › Outliner Manual: select it, or put it back if it was deleted.
+    @objc func showManual(_ sender: Any?) {
+        if let existing = store.root.children.first(where: { $0.title == Self.manualTitle }) {
+            if navigator.isFiltering { tagsPanel.clearSelection(nil); navigator.clearSearch(nil) }
+            navigator.select(existing)
+            editor.show(existing)
+            updateTitle()
+            return
+        }
+        guard let manual = bundledManual else { NSSound.beep(); return }
+        if navigator.isFiltering { tagsPanel.clearSelection(nil); navigator.clearSearch(nil) }
+        var node: OutlineNode?
+        performTreeChange(select: nil) {
+            node = try store.copyDocument(from: manual, to: store.root, at: 0)
+        }
+        if let node {
+            navigator.rebuild(expanded: navigator.expandedNodes() + [node], select: node)
+            editor.show(node)
+            updateTitle()
+        }
+    }
+
+    // MARK: - Import Markdown files
+
+    @objc func importMarkdownFiles(_ sender: Any?) {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = [UTType(filenameExtension: "md")!, UTType(filenameExtension: "markdown") ?? .plainText, .folder]
+        panel.message = "Choose Markdown files or folders to import. Images they link to are copied too."
+        panel.prompt = "Import"
+
+        let selected = navigator.selectedNode
+        let popup = NSPopUpButton()
+        popup.addItem(withTitle: selected.map { "Below “\($0.title)”" } ?? "At the end")
+        if let selected { popup.addItem(withTitle: "Inside “\(selected.title)”") }
+        popup.addItem(withTitle: "At the top level")
+        let label = NSTextField(labelWithString: "Import:")
+        let row = NSStackView(views: [label, popup])
+        row.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        panel.accessoryView = row
+        panel.isAccessoryViewDisclosed = true
+
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .OK else { return }
+            let choice = popup.titleOfSelectedItem ?? ""
+            let parent: OutlineNode, index: Int
+            if choice.hasPrefix("Inside"), let selected {
+                (parent, index) = (selected, selected.children.count)
+            } else if choice.hasPrefix("Below"), let selected, let p = selected.parent, let i = selected.indexInParent {
+                (parent, index) = (p, i + 1)
+            } else {
+                (parent, index) = (self.store.root, self.store.root.children.count)
+            }
+            self.importFiles(panel.urls, into: parent, at: index)
+        }
+    }
+
+    /// Imports .md files / folders (menu or Finder drop) and selects the first one.
+    func importFiles(_ urls: [URL], into parent: OutlineNode, at index: Int) {
+        let sources = urls.filter { url in
+            var isDir: ObjCBool = false
+            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+            return isDir.boolValue || ["md", "markdown"].contains(url.pathExtension.lowercased())
+        }
+        guard !sources.isEmpty else { NSSound.beep(); return }
+        var created: [OutlineNode] = []
+        var position = min(index, parent.children.count)
+        performTreeChange(select: nil) {
+            for url in sources {
+                created.append(try store.importMarkdown(from: url, to: parent, at: position))
+                position += 1
+            }
+        }
+        guard let first = created.first else { return }
+        navigator.select(first)
+        editor.show(first)
+        updateTitle()
+        let total = created.reduce(0) { $0 + $1.subtree.count }
+        editor.updateStatus(warning: nil)
+        if total > 1 { editor.updateStatus(info: "Imported \(total) documents.") }
+    }
+
+    func navigator(_ nav: NavigatorViewController, importFiles urls: [URL], into parent: OutlineNode?, at index: Int) {
+        let target = parent ?? store.root
+        importFiles(urls, into: target, at: index < 0 ? target.children.count : index)
     }
 
     // MARK: - Import from Apple Notes
@@ -576,9 +701,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             alert.informativeText = "\(failure.localizedDescription)\n\nImported so far: \(summary.notes) notes in \(summary.folders) folders."
         } else {
             alert.messageText = "Imported \(summary.notes) note\(summary.notes == 1 ? "" : "s") in \(summary.folders) folder\(summary.folders == 1 ? "" : "s")"
-            alert.informativeText = summary.skippedLocked > 0
-                ? "\(summary.skippedLocked) locked note\(summary.skippedLocked == 1 ? " was" : "s were") skipped."
-                : "Your notes in Apple Notes were not changed."
+            var info: [String] = []
+            if summary.images > 0 { info.append("\(summary.images) image\(summary.images == 1 ? "" : "s") imported.") }
+            if summary.skippedLocked > 0 {
+                info.append("\(summary.skippedLocked) locked note\(summary.skippedLocked == 1 ? " was" : "s were") skipped.")
+            }
+            info.append("Your notes in Apple Notes were not changed.")
+            alert.informativeText = info.joined(separator: " ")
         }
         alert.beginSheetModal(for: window)
     }
@@ -608,7 +737,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private func move(_ direction: MoveDirection) {
         if navigator.isFiltering {
             NSSound.beep()
-            editor.updateStatus(warning: "Moving is off while a tag filter is on. Press Esc in the tag list to show all documents.")
+            editor.updateStatus(warning: "Moving is off while the tree is filtered (search or tags). Clear the search / tag selection to move documents.")
             return
         }
         guard let node = navigator.selectedNode, let parent = node.parent, let index = node.indexInParent else { return }
@@ -681,10 +810,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     func navigator(_ nav: NavigatorViewController, didSelect node: OutlineNode?) {
         editor.show(node)
         updateTitle()
+        editor.highlight(terms: navigator.searchTerms)
     }
 
     func navigator(_ nav: NavigatorViewController, move direction: MoveDirection) {
         move(direction)
+    }
+
+    func navigator(_ nav: NavigatorViewController, moveNode node: OutlineNode, to parent: OutlineNode, at index: Int) {
+        performTreeChange(select: node) {
+            try store.move(node, to: parent, at: index)
+        }
     }
 
     func navigator(_ nav: NavigatorViewController, rename node: OutlineNode, to title: String) -> Bool {
@@ -703,6 +839,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func navigatorRequestsEditorFocus(_ nav: NavigatorViewController) { editor.focus() }
+
+    func navigatorSearchChanged(_ nav: NavigatorViewController) {
+        editor.saveNow()
+    }
+
+    @objc func searchDocuments(_ sender: Any?) {
+        if sidebarCollapsed { split.toggleSidebar(nil) }
+        navigator.focusSearch()
+    }
+
+    private var sidebarCollapsed: Bool { split.splitViewItems.first?.isCollapsed ?? false }
 
     func navigatorRequestsDelete(_ nav: NavigatorViewController) { deleteOutlineDocument(nil) }
 

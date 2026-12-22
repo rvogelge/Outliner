@@ -34,6 +34,25 @@ enum Settings {
         set { defaults.set(newValue, forKey: "AskForImageName") }
     }
 
+    static var interfaceDesign: InterfaceDesign {
+        get { InterfaceDesign(rawValue: defaults.string(forKey: "InterfaceDesign") ?? "") ?? .classic }
+        set {
+            defaults.set(newValue.rawValue, forKey: "InterfaceDesign")
+            NotificationCenter.default.post(name: .interfaceDesignChanged, object: nil)
+        }
+    }
+
+    /// Root folders that already received the bundled manual (so a deleted manual stays deleted).
+    static func manualInstalled(in root: URL) -> Bool {
+        (defaults.stringArray(forKey: "ManualInstalledRoots") ?? []).contains(root.standardizedFileURL.path)
+    }
+
+    static func setManualInstalled(in root: URL) {
+        var roots = defaults.stringArray(forKey: "ManualInstalledRoots") ?? []
+        if !roots.contains(root.standardizedFileURL.path) { roots.append(root.standardizedFileURL.path) }
+        defaults.set(roots, forKey: "ManualInstalledRoots")
+    }
+
     private static let selectedKey = "LastSelectedPath"
     static var lastSelectedPath: [String]? {
         get { defaults.stringArray(forKey: selectedKey) }
@@ -72,7 +91,23 @@ final class SettingsWindowController: NSWindowController {
         let askName = NSButton(checkboxWithTitle: "Ask for a name when adding an image",
                                target: self, action: #selector(toggleAskName(_:)))
         askName.state = Settings.askForImageName ? .on : .off
-        let stack = NSStackView(views: [row, hint, askName, buttons])
+
+        let designLabel = NSTextField(labelWithString: "Design:")
+        // Radio buttons with the same action in one stack form a group.
+        let radios = InterfaceDesign.allCases.enumerated().map { index, design in
+            let radio = NSButton(radioButtonWithTitle: design.title, target: self, action: #selector(designChanged(_:)))
+            radio.tag = index
+            radio.state = design == Settings.interfaceDesign ? .on : .off
+            return radio
+        }
+        let designHint = NSTextField(wrappingLabelWithString:
+            "Classic follows the standard macOS look. Modern uses the colours of the app icon, with raised, rounded surfaces.")
+        designHint.font = .systemFont(ofSize: 11)
+        designHint.textColor = .secondaryLabelColor
+        let designRow = NSStackView(views: [designLabel] + radios)
+        designRow.spacing = 12
+
+        let stack = NSStackView(views: [row, hint, askName, designRow, designHint, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
@@ -88,6 +123,7 @@ final class SettingsWindowController: NSWindowController {
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40),
             hint.widthAnchor.constraint(equalTo: row.widthAnchor),
+            designHint.widthAnchor.constraint(equalTo: row.widthAnchor),
             buttons.widthAnchor.constraint(equalTo: row.widthAnchor),
             content.widthAnchor.constraint(equalToConstant: 520),
         ])
@@ -112,6 +148,11 @@ final class SettingsWindowController: NSWindowController {
             Settings.rootURL = url
             self?.pathControl.url = url
         }
+    }
+
+    @objc private func designChanged(_ sender: NSButton) {
+        guard InterfaceDesign.allCases.indices.contains(sender.tag) else { return }
+        Settings.interfaceDesign = InterfaceDesign.allCases[sender.tag]
     }
 
     @objc private func toggleAskName(_ sender: NSButton) {

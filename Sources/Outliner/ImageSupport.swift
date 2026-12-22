@@ -4,6 +4,8 @@ import UniformTypeIdentifiers
 extension NSAttributedString.Key {
     /// Marks a Markdown image reference; the value is an `InlineImage`.
     static let outlinerImage = NSAttributedString.Key("OutlinerInlineImage")
+    /// Marks a clickable link; the value is the resolved `URL`.
+    static let outlinerLink = NSAttributedString.Key("OutlinerLink")
 }
 
 /// An image shown below its Markdown line in the editor.

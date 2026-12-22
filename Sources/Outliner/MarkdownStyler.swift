@@ -31,6 +31,7 @@ final class MarkdownStyler {
     private let italicUnder = rx(#"(?<![\w_\\])_(?![\s_])(.+?)(?<![\s_\\])_(?![\w_])"#)
     private let strike = rx(#"~~(?=\S)(.+?)(?<=\S)~~"#)
     private let link = rx(#"(?<!!)\[([^\]\n]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)"#)
+    private let bareURL = rx(#"\b(?:https?://|www\.)[^\s<>()\[\]]+[^\s<>()\[\].,;:!?'"]"#)
 
     // MARK: Fonts & colors
 
@@ -65,7 +66,12 @@ final class MarkdownStyler {
     func style(_ ts: NSTextStorage, reveal: NSRange, target: NSRange? = nil) {
         let ns = ts.string as NSString
         let full = NSRange(location: 0, length: ns.length)
-        let tgt = target.map { ns.paragraphRange(for: $0) } ?? full
+        var tgt = target.map { ns.paragraphRange(for: $0) } ?? full
+        // A table is laid out as a whole: restyle all of it when any row is touched.
+        let tables = tableBlocks(ns)
+        for t in tables where NSIntersectionRange(t.full, tgt).length > 0 || NSLocationInRange(tgt.location, t.full) {
+            tgt = NSUnionRange(tgt, t.full)
+        }
 
         ts.beginEditing()
         ts.setAttributes(baseAttributes, range: tgt)
@@ -94,7 +100,149 @@ final class MarkdownStyler {
                 self.styleInline(ts, ns, lineRange: lineRange, revealed: revealed)
             }
         }
+        for t in tables where NSIntersectionRange(t.full, tgt).length > 0 {
+            styleTable(ts, ns, t, reveal: reveal)
+        }
         ts.endEditing()
+    }
+
+    // MARK: Tables
+
+    struct TableBlock {
+        let rows: [NSRange]   // line ranges without newline; rows[1] is the |---| row
+        let full: NSRange     // all lines including newlines
+    }
+
+    private let tableSeparator = rx(#"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$|^\s*\|\s*:?-+:?\s*\|\s*$"#)
+
+    /// GitHub-style tables: a row with pipes, a |---| row, then rows with pipes (not in code blocks).
+    func tableBlocks(_ ns: NSString) -> [TableBlock] {
+        var lines: [(range: NSRange, enclosing: NSRange, code: Bool)] = []
+        var inFence = false
+        ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: [.byLines, .substringNotRequired]) { _, r, e, _ in
+            let t = ns.substring(with: r).trimmingCharacters(in: .whitespaces)
+            let fence = t.hasPrefix("```") || t.hasPrefix("~~~")
+            lines.append((r, e, inFence || fence))
+            if fence { inFence.toggle() }
+        }
+        var blocks: [TableBlock] = []
+        var i = 1   // never the title line
+        while i + 1 < lines.count {
+            let head = lines[i], sep = lines[i + 1]
+            guard !head.code, !sep.code, ns.substring(with: head.range).contains("|"),
+                  tableSeparator.firstMatch(in: ns as String, range: sep.range) != nil else { i += 1; continue }
+            var j = i + 2
+            while j < lines.count, !lines[j].code, ns.substring(with: lines[j].range).contains("|") { j += 1 }
+            let rows = lines[i..<j].map(\.range)
+            blocks.append(TableBlock(rows: rows, full: NSUnionRange(lines[i].enclosing, lines[j - 1].enclosing)))
+            i = j
+        }
+        return blocks
+    }
+
+    private enum Alignment { case left, center, right }
+
+    /// Pipe positions of a row, ignoring escaped pipes and pipes inside `code`.
+    private func cells(of row: NSRange, in ns: NSString) -> (cells: [NSRange], opening: [Int?]) {
+        var pipes: [Int] = []
+        var inCode = false
+        for i in row.location..<NSMaxRange(row) {
+            let c = ns.character(at: i)
+            if c == 96 { inCode.toggle() }                     // `
+            if c == 124, !inCode, i == row.location || ns.character(at: i - 1) != 92 { pipes.append(i) }  // | not after \
+        }
+        let text = ns.substring(with: row)
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        var bounds = pipes
+        if !trimmed.hasPrefix("|") { bounds.insert(row.location - 1, at: 0) }
+        if !trimmed.hasSuffix("|") { bounds.append(NSMaxRange(row)) }
+        var cells: [NSRange] = [], opening: [Int?] = []
+        for (a, b) in zip(bounds, bounds.dropFirst()) {
+            cells.append(NSRange(location: a + 1, length: max(0, b - a - 1)))
+            opening.append(a >= row.location ? a : nil)
+        }
+        return (cells, opening)
+    }
+
+    private static let tableHeaderBackground = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.10) : NSColor(white: 0, alpha: 0.06)
+    }
+    private static let tableStripe = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 1, alpha: 0.04) : NSColor(white: 0, alpha: 0.025)
+    }
+
+    private func styleTable(_ ts: NSTextStorage, _ ns: NSString, _ table: TableBlock, reveal: NSRange) {
+        let revealed = NSIntersectionRange(table.full, reveal).length > 0 || NSLocationInRange(reveal.location, table.full)
+        let parsed = table.rows.map { cells(of: $0, in: ns) }
+
+        // Column alignment from the |:---:| row.
+        let alignments: [Alignment] = parsed[1].cells.map { cell in
+            let t = ns.substring(with: cell).trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix(":") && t.hasSuffix(":") { return .center }
+            return t.hasSuffix(":") ? .right : .left
+        }
+
+        // Rows sit flush against each other; the hidden |---| row takes no height.
+        let rowStyle = NSMutableParagraphStyle()
+        rowStyle.lineSpacing = 2
+        rowStyle.paragraphSpacing = 0
+        rowStyle.paragraphSpacingBefore = 0
+        let collapsed = NSMutableParagraphStyle()
+        collapsed.maximumLineHeight = 1
+        collapsed.minimumLineHeight = 1
+        collapsed.paragraphSpacing = 0
+        for (r, row) in table.rows.enumerated() {
+            let p = parsed[r]
+            let paragraph = ns.paragraphRange(for: row)
+            ts.addAttribute(.paragraphStyle, value: (r == 1 && !revealed) ? collapsed : rowStyle, range: paragraph)
+            for pipe in p.opening.compactMap({ $0 }) + p.cells.compactMap({ NSMaxRange($0) < NSMaxRange(row) && ns.character(at: NSMaxRange($0)) == 124 ? NSMaxRange($0) : nil }) {
+                ts.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: NSRange(location: pipe, length: 1))
+            }
+            if r == 0 {
+                for cell in p.cells where cell.length > 0 {
+                    transformFont(ts, cell) { NSFontManager.shared.convert($0, toHaveTrait: .boldFontMask) }
+                }
+                ts.addAttribute(.backgroundColor, value: Self.tableHeaderBackground, range: row)
+            } else if r == 1 {
+                if revealed {
+                    ts.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: row)
+                } else {
+                    ts.addAttributes([.font: Self.hiddenFont, .foregroundColor: NSColor.clear], range: row)
+                }
+            } else if r % 2 == 1 {
+                ts.addAttribute(.backgroundColor, value: Self.tableStripe, range: row)
+            }
+        }
+
+        // Column widths from the rendered cells; pad each cell with kerning (the text is unchanged).
+        let columns = parsed.map(\.cells.count).max() ?? 0
+        var widths = [CGFloat](repeating: 0, count: columns)
+        for (r, p) in parsed.enumerated() where r != 1 {
+            for (c, cell) in p.cells.enumerated() {
+                widths[c] = max(widths[c], cell.length > 0 ? ts.attributedSubstring(from: cell).size().width : 0)
+            }
+        }
+        for (r, p) in parsed.enumerated() where r != 1 {
+            for (c, cell) in p.cells.enumerated() {
+                let width = cell.length > 0 ? ts.attributedSubstring(from: cell).size().width : 0
+                let extra = widths[c] - width + 6
+                guard extra > 0.5 else { continue }
+                let alignment = c < alignments.count ? alignments[c] : .left
+                let before = p.opening[c]                       // the pipe left of the cell
+                let after = cell.length > 0 ? NSMaxRange(cell) - 1 : before  // last character of the cell
+                func pad(_ index: Int?, _ amount: CGFloat) {
+                    guard let index, amount > 0 else { return }
+                    let current = ts.attribute(.kern, at: index, effectiveRange: nil) as? CGFloat ?? 0
+                    ts.addAttribute(.kern, value: current + amount, range: NSRange(location: index, length: 1))
+                }
+                switch alignment {
+                case .left: pad(after ?? before, extra)
+                case .right: before != nil ? pad(before, extra) : pad(after, extra)
+                case .center:
+                    if before != nil { pad(before, extra / 2); pad(after, extra / 2) } else { pad(after, extra) }
+                }
+            }
+        }
     }
 
     private static func isRevealed(_ line: NSRange, _ reveal: NSRange) -> Bool {
@@ -215,13 +363,38 @@ final class MarkdownStyler {
         }
         styleImages(ts, ns, lineRange: lineRange, revealed: revealed, excluded: codeRanges)
         if lineRange.location > 0 { styleTags(ts, ns, lineRange: lineRange) }
+        var linkRanges: [NSRange] = []
         for m in link.matches(in: s, range: lineRange) where free(m.range) {
             let text = m.range(at: 1)
             let close = NSMaxRange(m.range) - NSMaxRange(text)
             span(ts, ns, m.range, open: 1, close: close, revealed: revealed,
                  attributes: [.foregroundColor: NSColor.linkColor,
                               .underlineStyle: NSUnderlineStyle.single.rawValue])
+            if let url = resolveLink(ns.substring(with: m.range(at: 2))) {
+                ts.addAttribute(.outlinerLink, value: url, range: m.range)
+            }
+            linkRanges.append(m.range)
         }
+        for m in bareURL.matches(in: s, range: lineRange) where free(m.range, linkRanges) {
+            var attrs: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.linkColor,
+                                                        .underlineStyle: NSUnderlineStyle.single.rawValue]
+            if let url = resolveLink(ns.substring(with: m.range)) { attrs[.outlinerLink] = url }
+            ts.addAttributes(attrs, range: m.range)
+        }
+    }
+
+    /// The URL a Markdown link target points to: web and mail addresses as
+    /// they are, `www.…` as https, other paths relative to the document folder.
+    func resolveLink(_ raw: String) -> URL? {
+        var target = raw.trimmingCharacters(in: .whitespaces)
+        if target.hasPrefix("<"), target.hasSuffix(">") { target = String(target.dropFirst().dropLast()) }
+        guard !target.isEmpty, !target.hasPrefix("#") else { return nil }
+        if target.lowercased().hasPrefix("www.") { return URL(string: "https://" + target) }
+        if let url = URL(string: target), let scheme = url.scheme, scheme.count > 1 { return url }
+        let path = (target.removingPercentEncoding ?? target).components(separatedBy: "#")[0]
+        if path.hasPrefix("/") { return URL(fileURLWithPath: path) }
+        if path.hasPrefix("~") { return URL(fileURLWithPath: (path as NSString).expandingTildeInPath) }
+        return documentFolder?.appendingPathComponent(path).standardizedFileURL
     }
 
     // MARK: Tags

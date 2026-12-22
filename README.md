@@ -7,9 +7,31 @@ A native macOS outliner. Every document is a Markdown file; the outline hierarch
 ```bash
 ./scripts/build-app.sh            # -> build/Outliner.app
 ./scripts/build-app.sh --install  # also copies it to ~/Applications
+./scripts/make-package.sh         # -> dist/Outliner-<version>.pkg and .dmg for other Macs
 ```
 
 Needs only the Xcode Command Line Tools (Swift 5.10+), macOS 14+.
+
+## Installing on another Mac
+
+`make-package.sh` builds a universal app (Apple silicon + Intel, macOS 14+) and wraps it two ways:
+
+- **`Outliner-<version>.pkg`** – installer; puts Outliner.app into /Applications. Its Read Me step shows the
+  complete manual.
+- **`Outliner-<version>.dmg`** – disk image; drag Outliner onto Applications. Contains `Outliner Manual.pdf`.
+
+The PDF and HTML manual are rendered from `Resources/Manual` by the app itself
+(`Outliner --export-manual <out> Resources/Manual`), so they always match the manual inside the app.
+
+The app is self-contained (manual included). It is signed ad hoc, not with an Apple Developer ID, so on another
+Mac macOS asks once: open System Settings › Privacy & Security and click **Open Anyway** (for the installer and
+again for the app). The version comes from `CFBundleShortVersionString` in `Resources/Info.plist`.
+
+## Manual
+
+`Resources/Manual/` holds the user manual as an Outliner document with chapters. It is bundled in the app and
+copied to the top level of a root folder the first time Outliner opens it (once per folder, so a deleted manual
+stays deleted). **Help › Outliner Manual** (⌘?) opens it or puts it back.
 
 ## How documents are stored
 
@@ -25,7 +47,9 @@ Needs only the Xcode Command Line Tools (Swift 5.10+), macOS 14+.
 
 - The first line of a document is its title, and the file name follows it (saved ~1 s after typing stops).
   `/` and `:` become `-`. If the name is taken at that level, the file keeps its old name and the status bar says why.
-- Renaming in the navigator (click a selected row, or File › Rename) rewrites the title line.
+- Renaming in the navigator (double-click the name, or File › Rename) rewrites the title line. A single click only selects.
+- Drag documents in the navigator to move them (between rows, or onto a document to make it a child). Dragging one
+  out to Finder or Mail hands over its `.md` file.
 - Renaming a `.md` file or a children folder in Finder renames its partner and the title line too.
 - A folder without a matching `.md` shows as a folder node; its `.md` is created when you first type in it.
 - The order of siblings is kept in a hidden `.outliner.json` per folder.
@@ -56,6 +80,13 @@ Markdown markup is hidden except on the line with the caret. Hover a formatted w
 
 The toolbar has buttons for new document, new child, delete, move up/down/out/in and Show in Finder.
 
+## Search
+
+The search field above the document tree (⇧⌘F) filters the tree as you type: documents whose title or text
+contains all the words (case and accents ignored). Parent documents stay visible in grey. ↓ or Return jumps into the
+results, Esc clears the search. Opening a result scrolls to and flashes the first match. Search combines with the
+tag filter; moving documents is off while the tree is filtered.
+
 ## Tags
 
 - Tag a document by typing `#tag` anywhere in it (`#work/client` for nested tags), or with **Add Tag…** (⇧⌘T, or
@@ -80,7 +111,13 @@ The toolbar has buttons for new document, new child, delete, move up/down/out/in
   sub-documents and the images inline. **Send as Attachments…** attaches the `.md` and image files instead.
 - **Share** (toolbar button, or Outline › Share) gives each target content that keeps the images:
   Mail – images inline · Messages – text plus the image files · AirDrop – a PDF of the document ·
-  Notes, Freeform, Reminders… – formatted text with embedded images · Save as PDF… · More… (share sheet with the PDF).
+  Notes – a new note in the default folder with the images in place (created through Notes scripting) ·
+  Freeform, Reminders… – formatted text plus the image files · Save as PDF… · More… (share sheet with the PDF).
+
+## Links
+
+Click a link (`[text](url)` or a plain `https://…` / `www.…` address) to open it in the browser; relative paths
+open files next to the document. On the cursor's line, where the Markdown is shown, a click edits — ⌘-click opens.
 
 ## Images
 
@@ -93,12 +130,24 @@ The name prompt can be turned off in Settings.
 When a document moves to another level, its images move with it (images still used by other documents there are
 copied). Deleting a document moves the images only it used to the Trash.
 
+## Import Markdown files
+
+File › Import Markdown Files… (⇧⌘O) imports `.md` files and folders — below the selected document, inside it, or
+at the top level. You can also drag them from Finder into the document tree, right where they should go.
+The originals are copied, not moved. A file starting with `# Heading` gets that heading as its title (and file
+name); otherwise the file name becomes the title and is added as the first line. A folder becomes a document with
+its files and sub-folders as children; a `Name.md` next to a `Name/` folder keeps its children. Linked images are
+copied along, and files in other encodings are converted to UTF-8.
+
 ## Import from Apple Notes
 
 File › Import from Apple Notes… (⇧⌘I, or the toolbar button) lists your Notes folders. Pick folders and a target
 (top level or inside the selected document). Each folder becomes a document with its notes as child documents,
-converted from Notes HTML to Markdown, with the notes' creation and modification dates. Locked notes are skipped,
-images become `*[image]*`, and nothing in Notes is changed. The first import asks for permission to control Notes
+converted from Notes HTML to Markdown, with the notes' creation and modification dates. Embedded images are saved
+next to the document (named after the Notes attachment or the note) and linked in place; other attachments are
+not imported. Locked notes are skipped, and nothing in Notes is changed. The first import asks for permission to control Notes
 (System Settings › Privacy & Security › Automation).
 
-Settings (⌘,) chooses the root folder (default `~/Documents/Outliner`).
+Settings (⌘,) chooses the root folder (default `~/Documents/Outliner`) and the design: **Classic** (standard macOS
+look) or **Modern** (the icon's sky blue, navy and cream; blue gradient sidebar with raised selection pills, the
+document on a rounded cream sheet with a shadow). The window switches immediately.

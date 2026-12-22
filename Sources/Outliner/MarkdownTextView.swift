@@ -112,6 +112,48 @@ final class MarkdownTextView: NSTextView {
         if let name = sender.representedObject as? String { onRenameImage?(name) }
     }
 
+    // MARK: - Links
+
+    /// The link under a mouse event, if a click there should open it: always
+    /// with ⌘, otherwise only where the markup is hidden (not on the caret's line).
+    private func clickableLink(for event: NSEvent) -> URL? {
+        guard let lm = layoutManager, let tc = textContainer, let ts = textStorage, ts.length > 0 else { return nil }
+        var point = convert(event.locationInWindow, from: nil)
+        point.x -= textContainerOrigin.x
+        point.y -= textContainerOrigin.y
+        let glyph = lm.glyphIndex(for: point, in: tc)
+        guard lm.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: tc).contains(point) else { return nil }
+        let index = lm.characterIndexForGlyph(at: glyph)
+        guard index < ts.length, let url = ts.attribute(.outlinerLink, at: index, effectiveRange: nil) as? URL else { return nil }
+        if event.modifierFlags.contains(.command) { return url }
+        let ns = string as NSString
+        let caretPara = ns.paragraphRange(for: NSRange(location: min(selectedRange().location, ns.length), length: 0))
+        return NSLocationInRange(index, caretPara) && isEditable ? nil : url
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 1, let url = clickableLink(for: event) {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        if clickableLink(for: event) != nil { NSCursor.pointingHand.set() }
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        guard let window else { return }
+        let fake = NSEvent.mouseEvent(with: .mouseMoved, location: window.mouseLocationOutsideOfEventStream,
+                                      modifierFlags: event.modifierFlags, timestamp: event.timestamp,
+                                      windowNumber: window.windowNumber, context: nil,
+                                      eventNumber: 0, clickCount: 0, pressure: 0)
+        if let fake { mouseMoved(with: fake) }
+    }
+
     override func cancelOperation(_ sender: Any?) {
         if let onEscape { onEscape() } else { super.cancelOperation(sender) }
     }

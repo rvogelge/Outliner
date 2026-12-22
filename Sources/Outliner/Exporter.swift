@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 /// Turns a document (with its sub-documents) into clipboard / mail content.
 enum Exporter {
@@ -45,6 +46,23 @@ enum Exporter {
 
     static func htmlPage(_ node: OutlineNode, store: DocumentStore) -> String {
         MarkdownToHTML.page(body: htmlBody(node, store: store), title: node.title)
+    }
+
+    /// HTML for a new Apple Notes note: the images embedded as data URLs,
+    /// which Notes turns into attachments at their place in the text.
+    static func notesHTML(_ node: OutlineNode, store: DocumentStore) -> String {
+        let html = htmlBody(node, store: store)
+        let rx = try! NSRegularExpression(pattern: #"<img src="(file:[^"]+)""#)
+        let ns = html as NSString
+        var result = html
+        for m in rx.matches(in: html, range: NSRange(location: 0, length: ns.length)).reversed() {
+            let src = ns.substring(with: m.range(at: 1)).replacingOccurrences(of: "&amp;", with: "&")
+            guard let url = URL(string: src), let data = try? Data(contentsOf: url) else { continue }
+            let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "image/png"
+            let replacement = "<img src=\"data:\(mime);base64,\(data.base64EncodedString())\""
+            result = (result as NSString).replacingCharacters(in: m.range, with: replacement)
+        }
+        return result
     }
 
     static func attributed(_ node: OutlineNode, store: DocumentStore) -> NSAttributedString {

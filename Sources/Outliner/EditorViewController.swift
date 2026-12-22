@@ -16,6 +16,10 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
     private let statusLabel = NSTextField(labelWithString: "")
     private let placeholder = NSTextField(labelWithString: "")
     private var scrollView: NSScrollView!
+    private let card = CardView()
+    private let statusDivider = NSBox()
+    private var classicConstraints: [NSLayoutConstraint] = []
+    private var modernConstraints: [NSLayoutConstraint] = []
 
     private var dirty = false
     private var lastSaved = ""
@@ -25,7 +29,7 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
     // MARK: - View
 
     override func loadView() {
-        let root = NSView()
+        let root = ThemedBackgroundView(kind: .canvas)
 
         scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
@@ -66,16 +70,18 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
         tv.onChooseImages = { [weak self] in self?.chooseImages() }
         tv.onRenameImage = { [weak self] name in self?.renameImage(name) }
         scrollView.documentView = tv
+        card.translatesAutoresizingMaskIntoConstraints = false
+        card.content.addSubview(scrollView)
 
         statusLabel.font = .systemFont(ofSize: 11)
-        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.textColor = statusColor
         statusLabel.lineBreakMode = .byTruncatingMiddle
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let statusBar = NSView()
         statusBar.translatesAutoresizingMaskIntoConstraints = false
         statusBar.addSubview(statusLabel)
-        let divider = NSBox()
+        let divider = statusDivider
         divider.boxType = .separator
         divider.translatesAutoresizingMaskIntoConstraints = false
 
@@ -84,16 +90,29 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
         placeholder.alignment = .center
         placeholder.translatesAutoresizingMaskIntoConstraints = false
 
-        root.addSubview(scrollView)
+        root.addSubview(card)
         root.addSubview(divider)
         root.addSubview(statusBar)
         root.addSubview(placeholder)
 
+        // Classic: the text fills the area. Modern: a raised sheet with a margin.
+        classicConstraints = [
+            card.topAnchor.constraint(equalTo: root.topAnchor),
+            card.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            card.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            card.bottomAnchor.constraint(equalTo: divider.topAnchor),
+        ]
+        modernConstraints = [
+            card.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor, constant: 10),
+            card.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            card.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            card.bottomAnchor.constraint(equalTo: divider.topAnchor, constant: -4),
+        ]
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: root.topAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: divider.topAnchor),
+            scrollView.topAnchor.constraint(equalTo: card.content.topAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: card.content.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: card.content.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: card.content.bottomAnchor),
             divider.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             divider.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
@@ -109,7 +128,26 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
             root.widthAnchor.constraint(greaterThanOrEqualToConstant: 360),
         ])
         view = root
+        applyDesign()
+        NotificationCenter.default.addObserver(self, selector: #selector(applyDesign),
+                                               name: .interfaceDesignChanged, object: nil)
         showEmptyState()
+    }
+
+    private var statusColor: NSColor { InterfaceDesign.isModern ? Theme.inkSecondary : .secondaryLabelColor }
+
+    @objc private func applyDesign() {
+        let modern = InterfaceDesign.isModern
+        NSLayoutConstraint.deactivate(modern ? classicConstraints : modernConstraints)
+        NSLayoutConstraint.activate(modern ? modernConstraints : classicConstraints)
+        card.isRaised = modern
+        let background = modern ? Theme.paper : NSColor.textBackgroundColor
+        scrollView.backgroundColor = background
+        textView.backgroundColor = background
+        textView.insertionPointColor = modern ? Theme.accent : .controlAccentColor
+        statusDivider.isHidden = modern
+        if statusLabel.textColor != .systemOrange { statusLabel.textColor = statusColor }
+        view.needsDisplay = true
     }
 
     // MARK: - Showing documents
@@ -157,7 +195,7 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
             text = "# \(node.title)\n\n"
         } else if DocumentStore.fileTitle(of: text) != node.title {
             // The file was renamed: the file name wins.
-            text = DocumentStore.replacingFirstLine(in: text, with: "# \(node.title)")
+            text = DocumentStore.withTitleLine(text, title: node.title)
             needsWrite = true
         }
         let sel = textView.selectedRange()
@@ -190,6 +228,12 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
         statusLabel.stringValue = store.map { $0.root.childrenFolderURL.path } ?? ""
     }
 
+    /// A short note in the status bar (not a warning).
+    func updateStatus(info: String) {
+        statusLabel.textColor = statusColor
+        statusLabel.stringValue = info
+    }
+
     func updateStatus(warning: String? = nil) {
         guard let node else { return }
         if let warning {
@@ -197,7 +241,7 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
             statusLabel.textColor = .systemOrange
             return
         }
-        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.textColor = statusColor
         let words = textView.string.split { $0.isWhitespace || $0.isNewline }.count
         statusLabel.stringValue = "\(node.pathComponents.joined(separator: " › "))   ·   \(words) words"
     }
@@ -253,6 +297,24 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
         saveTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
             self?.saveNow()
         }
+    }
+
+    // MARK: - Search highlight
+
+    /// Scrolls to the first place one of the words occurs and flashes it.
+    func highlight(terms: [String]) {
+        guard !terms.isEmpty else { return }
+        let ns = textView.string as NSString
+        let options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
+        let title = (DocumentStore.firstLine(of: textView.string) as NSString).length
+        let ranges = terms.compactMap { term -> NSRange? in
+            let body = NSRange(location: min(title, ns.length), length: ns.length - min(title, ns.length))
+            let r = ns.range(of: term, options: options, range: body)
+            return r.location != NSNotFound ? r : nil
+        }
+        guard let first = ranges.min(by: { $0.location < $1.location }) else { return }
+        textView.scrollRangeToVisible(first)
+        DispatchQueue.main.async { self.textView.showFindIndicator(for: first) }
     }
 
     // MARK: - Tags

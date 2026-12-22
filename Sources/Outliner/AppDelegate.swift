@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         file.addItem(item("New Document", #selector(MainWindowController.newOutlineDocument(_:)), "n"))
         file.addItem(item("New Child Document", #selector(MainWindowController.newChildDocument(_:)), "+"))
         file.addItem(.separator())
+        file.addItem(item("Import Markdown Files…", #selector(MainWindowController.importMarkdownFiles(_:)), "o", [.command, .shift]))
         file.addItem(item("Import from Apple Notes…", #selector(MainWindowController.importFromNotes(_:)), "i", [.command, .shift]))
         file.addItem(.separator())
         file.addItem(item("Save", #selector(MainWindowController.saveOutlineDocument(_:)), "s"))
@@ -127,6 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let shareItem = outline.addItem(withTitle: "Share", action: nil, keyEquivalent: "")
         shareItem.submenu = mainWindow?.makeShareMenu() ?? NSMenu(title: "Share")
         outline.addItem(.separator())
+        outline.addItem(item("Search Documents", #selector(MainWindowController.searchDocuments(_:)), "f", [.command, .shift]))
         outline.addItem(item("Switch Navigator / Document", #selector(MainWindowController.switchFocus(_:)), "\t", [.control]))
         outline.addItem(item("Go to Navigator", #selector(MainWindowController.focusNavigator(_:)), "1", [.command, .option]))
         outline.addItem(item("Go to Document", #selector(MainWindowController.focusEditor(_:)), "2", [.command, .option]))
@@ -146,6 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Help
         let help = submenu(main, "Help")
+        help.addItem(item("Outliner Manual", #selector(MainWindowController.showManual(_:)), "?"))
         NSApp.helpMenu = help
 
         return main
