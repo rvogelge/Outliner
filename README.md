@@ -48,6 +48,9 @@ stays deleted). **Help › Outliner Manual** (⌘?) opens it or puts it back.
 - The first line of a document is its title, and the file name follows it (saved ~1 s after typing stops).
   `/` and `:` become `-`. If the name is taken at that level, the file keeps its old name and the status bar says why.
 - Renaming in the navigator (double-click the name, or File › Rename) rewrites the title line. A single click only selects.
+- **Open in Separate Window** (⌘O, toolbar, right-click) opens a document in its own window; any number can be open.
+  The main editor shows a note for a document that has its own window, tree changes are passed on, and the windows
+  reopen at launch. Esc / ⇧⌘L in such a window selects the document in the tree.
 - Drag documents in the navigator to move them (between rows, or onto a document to make it a child). Dragging one
   out to Finder or Mail hands over its `.md` file.
 - Renaming a `.md` file or a children folder in Finder renames its partner and the title line too.

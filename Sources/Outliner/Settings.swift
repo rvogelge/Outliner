@@ -19,6 +19,7 @@ enum Settings {
             defaults.set(newValue.path, forKey: "RootFolderPath")
             defaults.removeObject(forKey: expandedKey)
             defaults.removeObject(forKey: selectedKey)
+            defaults.removeObject(forKey: openWindowsKey)
             NotificationCenter.default.post(name: .rootFolderChanged, object: nil)
         }
     }
@@ -51,6 +52,13 @@ enum Settings {
         var roots = defaults.stringArray(forKey: "ManualInstalledRoots") ?? []
         if !roots.contains(root.standardizedFileURL.path) { roots.append(root.standardizedFileURL.path) }
         defaults.set(roots, forKey: "ManualInstalledRoots")
+    }
+
+    private static let openWindowsKey = "OpenWindowPaths"
+    /// Documents open in separate windows (path components), reopened at launch.
+    static var openWindowPaths: [[String]] {
+        get { (defaults.array(forKey: openWindowsKey) as? [[String]]) ?? [] }
+        set { defaults.set(newValue, forKey: openWindowsKey) }
     }
 
     private static let selectedKey = "LastSelectedPath"

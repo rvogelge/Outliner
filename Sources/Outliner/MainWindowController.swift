@@ -47,11 +47,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
         navigator.delegate = self
         editor.delegate = self
+        editor.isOpenElsewhere = { [weak self] node in self?.documentWindow(for: node) != nil }
+        editor.onShowElsewhere = { [weak self] node in self?.documentWindow(for: node)?.showWindow(nil) }
         tagsPanel.delegate = self
         window.onControlTab = { [weak self] in self?.switchFocus(nil) }
 
         openRoot(Settings.rootURL)
         NotificationCenter.default.addObserver(self, selector: #selector(rootChanged), name: .rootFolderChanged, object: nil)
+        DispatchQueue.main.async { [weak self] in self?.restoreDocumentWindows() }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -61,7 +64,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     @objc private func rootChanged() { openRoot(Settings.rootURL) }
 
     private func openRoot(_ url: URL) {
-        editor.saveNow()
+        saveAllEditors()
+        for wc in documentWindows { wc.window?.close() }
         editor.detach()
         store = DocumentStore(rootURL: url)
         store.didMutate = { [weak self] in self?.ignoreFileEventsUntil = Date().addingTimeInterval(1.5) }
@@ -79,7 +83,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func saveState() {
-        editor.saveNow()
+        saveAllEditors()
+        // While the main window closes, its separate windows close too; keep the list from before.
+        if !isClosing { Settings.openWindowPaths = documentWindows.compactMap { $0.node?.pathComponents } }
         Settings.expandedPaths = navigator.persistentExpandedPaths
         Settings.lastSelectedPath = navigator.selectedNode?.pathComponents
     }
@@ -117,6 +123,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let expanded = navigator.expandedPaths()
         let selectedPath = navigator.selectedNode?.pathComponents
         let editorPath = editor.node?.pathComponents
+        let windowPaths = documentWindows.map { ($0, $0.node?.pathComponents) }
         store.reload()
         navigator.reload(expandedPaths: expanded, select: selectedPath)
         refreshTags()
@@ -125,6 +132,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         } else if editorPath != nil {
             editor.detach()
             editor.show(navigator.selectedNode)
+        }
+        for (wc, path) in windowPaths {
+            if let path, let node = store.root.node(at: path) {
+                wc.editor.rebind(to: node)
+                wc.updateTitle()
+            } else {
+                wc.closeDiscarding()
+            }
         }
         updateTitle()
     }
@@ -148,11 +163,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     private func performTreeChange(select node: OutlineNode?, _ change: () throws -> Void) {
-        editor.saveNow()
+        saveAllEditors()
         let expanded = navigator.expandedNodes()
         do { try change() } catch { present(error) }
         navigator.rebuild(expanded: expanded, select: node)
         if let node { editor.reloadIfShowing(node) }
+        refreshDocumentWindows(after: node)
         refreshTags()
         updateTitle()
     }
@@ -167,7 +183,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func tagsSelectionChanged(_ tags: Set<String>) {
-        editor.saveNow()
+        saveAllEditors()
         navigator.setFilter(tags)
         if let selected = navigator.selectedNode, selected !== editor.node { editor.show(selected); updateTitle() }
     }
@@ -206,7 +222,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     private func changeTag(_ tag: String, to new: String?) {
-        editor.saveNow()
+        saveAllEditors()
         let changed = store.replaceTag(tag, with: new)
         if let open = editor.node, changed.contains(where: { $0 === open }) { editor.reloadIfShowing(open) }
         refreshTags()
@@ -303,6 +319,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private func delete(_ node: OutlineNode) {
         guard let parent = node.parent, let index = node.indexInParent else { return }
         if let open = editor.node, open === node || node.isAncestor(of: open) { editor.detach() }
+        for wc in documentWindows {
+            if let open = wc.node, open === node || node.isAncestor(of: open) { wc.closeDiscarding() }
+        }
         let expanded = navigator.expandedNodes()
         do { try store.delete(node) } catch { present(error) }
         let next: OutlineNode? = parent.children.isEmpty
@@ -328,7 +347,84 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         NSWorkspace.shared.activateFileViewerSelecting([node.hasFile ? node.fileURL : node.childrenFolderURL])
     }
 
-    @objc func saveOutlineDocument(_ sender: Any?) { editor.saveNow() }
+    @objc func saveOutlineDocument(_ sender: Any?) { saveAllEditors() }
+
+    // MARK: - Separate windows
+
+    private(set) var documentWindows: [DocumentWindowController] = []
+    private var isClosing = false
+
+    func documentWindow(for node: OutlineNode) -> DocumentWindowController? {
+        documentWindows.first { $0.node === node }
+    }
+
+    /// Saves the main editor and every separate window.
+    func saveAllEditors() {
+        editor.saveNow()
+        for wc in documentWindows { wc.editor.saveNow() }
+    }
+
+    @objc func openInSeparateWindow(_ sender: Any?) {
+        guard let node = navigator.selectedNode ?? editor.node else { NSSound.beep(); return }
+        openSeparateWindow(for: node)
+    }
+
+    func openSeparateWindow(for node: OutlineNode, activate: Bool = true) {
+        if let existing = documentWindow(for: node) {
+            existing.showWindow(nil)
+            return
+        }
+        editor.saveNow()
+        let wc = DocumentWindowController(node: node, store: store, owner: self)
+        wc.cascade(from: documentWindows.last?.window ?? window)
+        documentWindows.append(wc)
+        if activate { wc.showWindow(nil) } else { wc.window?.orderFront(nil) }
+        // The main editor now shows a note for this document.
+        if editor.node === node { editor.reload(); updateTitle() }
+    }
+
+    func documentWindowWillClose(_ wc: DocumentWindowController) {
+        documentWindows.removeAll { $0 === wc }
+        if let node = wc.node, editor.node === node { editor.reload() }
+    }
+
+    func documentWindow(_ wc: DocumentWindowController, didRename node: OutlineNode) {
+        navigator.refresh(node)
+        if editor.node === node { updateTitle(); editor.updateStatus() }
+    }
+
+    func documentWindow(_ wc: DocumentWindowController, didSave node: OutlineNode) {
+        navigator.refresh(node)
+        if store.consumeTagsChanged() { refreshTags() }
+    }
+
+    /// Brings the main window forward with `node` selected in the tree.
+    func revealInOutline(_ node: OutlineNode) {
+        if navigator.isFiltering, !navigator.isMatching(node) { tagsPanel.clearSelection(nil); navigator.clearSearch(nil) }
+        navigator.select(node)
+        editor.show(node)
+        updateTitle()
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(navigator.outlineView)
+    }
+
+    /// After a move or rename: the separate windows re-read their document and update their titles.
+    private func refreshDocumentWindows(after node: OutlineNode?) {
+        for wc in documentWindows {
+            if let node { wc.editor.reloadIfShowing(node) }
+            wc.updateTitle()
+        }
+    }
+
+    /// Reopens the separate windows that were open when Outliner quit.
+    private func restoreDocumentWindows() {
+        let paths = Settings.openWindowPaths
+        Settings.openWindowPaths = []
+        for path in paths {
+            if let node = store.root.node(at: path) { openSeparateWindow(for: node, activate: false) }
+        }
+        window?.makeKeyAndOrderFront(nil)
+    }
 
     // MARK: - Copy & paste documents
 
@@ -343,7 +439,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc func copyDocument(_ sender: Any?) {
         guard let node = actionNode else { NSSound.beep(); return }
-        editor.saveNow()
+        saveAllEditors()
         Exporter.copy(node, store: store)
     }
 
@@ -402,13 +498,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc func mailDocument(_ sender: Any?) {
         guard let node = actionNode else { NSSound.beep(); return }
-        editor.saveNow()
+        saveAllEditors()
         sendMail(subject: node.title, items: [Exporter.richText(node, store: store)])
     }
 
     @objc func mailDocumentAsAttachments(_ sender: Any?) {
         guard let node = actionNode else { NSSound.beep(); return }
-        editor.saveNow()
+        saveAllEditors()
         let files = Exporter.documentFiles(node, store: store) + Exporter.imageFiles(node, store: store)
         sendMail(subject: node.title, items: files)
     }
@@ -471,7 +567,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc private func shareChosen(_ sender: NSMenuItem) {
         guard let choice = sender.representedObject as? ShareChoice, let node = actionNode else { NSSound.beep(); return }
-        editor.saveNow()
+        saveAllEditors()
         do {
             switch choice.target {
             case .mail:
@@ -659,7 +755,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     @objc func importFromNotes(_ sender: Any?) {
         guard let window, importController == nil else { return }
-        editor.saveNow()
+        saveAllEditors()
         let selected = navigator.selectedNode
         let controller = ImportNotesController(selectedTitle: selected?.title)
         importController = controller
@@ -721,7 +817,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     @objc func switchFocus(_ sender: Any?) {
         guard let window else { return }
         if window.firstResponder === editor.textView {
-            editor.saveNow()
+            saveAllEditors()
             if let node = editor.node, navigator.selectedNode !== node { navigator.select(node) }
             window.makeFirstResponder(navigator.outlineView)
         } else if editor.node != nil {
@@ -771,6 +867,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         switch action {
         case #selector(deleteOutlineDocument(_:)), #selector(renameOutlineDocument(_:)):
             return selected != nil
+        case #selector(openInSeparateWindow(_:)):
+            return (selected ?? editor.node) != nil
         case #selector(moveDocumentUp(_:)) where navigator.isFiltering:
             return false
         case #selector(moveDocumentUp(_:)):
@@ -795,11 +893,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         case #selector(paste(_:)), #selector(pasteDocument(_:)), #selector(pasteAsChildDocument(_:)):
             return pasteboardHasDocument
         case #selector(addTag(_:)):
-            return editor.node != nil
+            return editor.editableNode != nil
         case #selector(removeTag(_:)):
             return !editor.currentTags.isEmpty
-        case #selector(saveOutlineDocument(_:)), #selector(focusEditor(_:)):
-            return editor.node != nil
+        case #selector(saveOutlineDocument(_:)):
+            return editor.node != nil || !documentWindows.isEmpty
+        case #selector(focusEditor(_:)):
+            return editor.editableNode != nil
         default:
             return true
         }
@@ -824,7 +924,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func navigator(_ nav: NavigatorViewController, rename node: OutlineNode, to title: String) -> Bool {
-        editor.saveNow()
+        saveAllEditors()
         do {
             try store.rename(node, to: title, uniquify: false)
         } catch {
@@ -834,6 +934,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         store.syncTitleLine(of: node)
         navigator.refresh(node)
         editor.reloadIfShowing(node)
+        refreshDocumentWindows(after: node)
         updateTitle()
         return true
     }
@@ -841,7 +942,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     func navigatorRequestsEditorFocus(_ nav: NavigatorViewController) { editor.focus() }
 
     func navigatorSearchChanged(_ nav: NavigatorViewController) {
-        editor.saveNow()
+        saveAllEditors()
     }
 
     @objc func searchDocuments(_ sender: Any?) {
@@ -870,15 +971,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     func editorRequestsNavigatorFocus(_ editor: EditorViewController) {
-        editor.saveNow()
+        saveAllEditors()
         if let node = editor.node { navigator.select(node) }
         window?.makeFirstResponder(navigator.outlineView)
     }
 
     // MARK: - Window
 
-    func windowWillClose(_ notification: Notification) { saveState() }
-    func windowDidResignKey(_ notification: Notification) { editor.saveNow() }
+    func windowWillClose(_ notification: Notification) {
+        saveState()
+        isClosing = true
+        // The app quits with its main window; the separate windows close with it.
+        for wc in documentWindows { wc.window?.close() }
+    }
+    func windowDidResignKey(_ notification: Notification) { saveAllEditors() }
 
     // MARK: - Toolbar
 
@@ -907,6 +1013,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
                  symbol: "envelope", action: #selector(mailDocument(_:))),
         ToolItem(id: .init("importNotes"), label: "Import Notes", tip: "Import from Apple Notes",
                  symbol: "square.and.arrow.down", action: #selector(importFromNotes(_:))),
+        ToolItem(id: .init("separateWindow"), label: "Separate Window", tip: "Open the document in a separate window (⌘O)",
+                 symbol: "macwindow.badge.plus", action: #selector(openInSeparateWindow(_:))),
         ToolItem(id: .init("reveal"), label: "Show in Finder", tip: "Show the file in Finder (⇧⌘R)",
                  symbol: "folder", action: #selector(revealInFinder(_:))),
     ]
@@ -917,7 +1025,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [.toggleSidebar, .sidebarTrackingSeparator] + Self.ids("new", "newChild", "delete") + [.space]
-            + Self.ids("up", "down", "outdent", "indent") + [.flexibleSpace] + Self.ids("tag", "mail") + [Self.shareItem] + Self.ids("importNotes", "reveal")
+            + Self.ids("up", "down", "outdent", "indent") + [.flexibleSpace] + Self.ids("tag", "mail") + [Self.shareItem] + Self.ids("separateWindow", "importNotes", "reveal")
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {

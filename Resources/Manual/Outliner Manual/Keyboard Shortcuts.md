@@ -40,6 +40,8 @@
 | ⇧⌘T | add tag |
 | ⌃⌘C ⌃⌘V | copy / paste document |
 | ⇧⌘M | send by mail |
+| ⌘O | open the document in a separate window |
+| ⇧⌘L | show the document of a separate window in the tree |
 | ⇧⌘O | import Markdown files |
 | ⇧⌘I | import from Apple Notes |
 | ⇧⌘R | reveal in Finder |

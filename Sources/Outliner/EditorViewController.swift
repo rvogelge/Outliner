@@ -15,6 +15,12 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
     private let styler = MarkdownStyler()
     private let statusLabel = NSTextField(labelWithString: "")
     private let placeholder = NSTextField(labelWithString: "")
+    private let showWindowButton = NSButton(title: "Show Window", target: nil, action: nil)
+    /// True for documents that are being edited in a separate window (the main editor then shows a note).
+    var isOpenElsewhere: ((OutlineNode) -> Bool)?
+    /// Brings the separate window of the document to the front.
+    var onShowElsewhere: ((OutlineNode) -> Void)?
+    private var showingElsewhereNote = false
     private var scrollView: NSScrollView!
     private let card = CardView()
     private let statusDivider = NSBox()
@@ -94,6 +100,12 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
         root.addSubview(divider)
         root.addSubview(statusBar)
         root.addSubview(placeholder)
+        showWindowButton.bezelStyle = .push
+        showWindowButton.target = self
+        showWindowButton.action = #selector(showElsewhere(_:))
+        showWindowButton.isHidden = true
+        showWindowButton.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(showWindowButton)
 
         // Classic: the text fills the area. Modern: a raised sheet with a margin.
         classicConstraints = [
@@ -125,6 +137,9 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
             statusLabel.centerYAnchor.constraint(equalTo: statusBar.centerYAnchor),
             placeholder.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
             placeholder.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+            placeholder.widthAnchor.constraint(lessThanOrEqualTo: scrollView.widthAnchor, constant: -40),
+            showWindowButton.centerXAnchor.constraint(equalTo: placeholder.centerXAnchor),
+            showWindowButton.topAnchor.constraint(equalTo: placeholder.bottomAnchor, constant: 12),
             root.widthAnchor.constraint(greaterThanOrEqualToConstant: 360),
         ])
         view = root
@@ -175,6 +190,30 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
         updateStatus()
     }
 
+    /// Shows the current document again (e.g. after its separate window opened or closed).
+    func reload() {
+        saveNow()
+        loadText(keepSelection: true)
+    }
+
+    @objc private func showElsewhere(_ sender: Any?) {
+        if let node { onShowElsewhere?(node) }
+    }
+
+    /// The document is edited in its own window: show a note instead of the text.
+    private func showOpenElsewhereNote(_ node: OutlineNode) {
+        showingElsewhereNote = true
+        textView.string = ""
+        textView.isEditable = false
+        textView.isSelectable = false
+        placeholder.stringValue = "“\(node.title)” is open in its own window."
+        placeholder.isHidden = false
+        showWindowButton.isHidden = false
+        lastSaved = ""
+        dirty = false
+        updateStatus()
+    }
+
     /// The document vanished on disk; drop it without writing it back.
     func detach() {
         saveTimer?.invalidate()
@@ -184,7 +223,10 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
     }
 
     private func loadText(keepSelection: Bool) {
+        showingElsewhereNote = false
+        showWindowButton.isHidden = true
         guard let node, let store else { showEmptyState(); return }
+        if isOpenElsewhere?(node) == true { showOpenElsewhereNote(node); return }
         placeholder.isHidden = true
         textView.isEditable = true
         textView.isSelectable = true
@@ -242,13 +284,17 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
             return
         }
         statusLabel.textColor = statusColor
+        if showingElsewhereNote {
+            statusLabel.stringValue = node.pathComponents.joined(separator: " › ")
+            return
+        }
         let words = textView.string.split { $0.isWhitespace || $0.isNewline }.count
         statusLabel.stringValue = "\(node.pathComponents.joined(separator: " › "))   ·   \(words) words"
     }
 
     /// Puts the caret into the title and selects it (after creating a document).
     func focusTitle() {
-        guard node != nil else { return }
+        guard node != nil, !showingElsewhereNote else { return }
         view.window?.makeFirstResponder(textView)
         let first = DocumentStore.firstLine(of: textView.string) as NSString
         var start = 0
@@ -257,7 +303,7 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
     }
 
     func focus() {
-        guard node != nil else { return }
+        guard node != nil, !showingElsewhereNote else { return }
         view.window?.makeFirstResponder(textView)
     }
 
@@ -266,7 +312,7 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
     func saveNow() {
         saveTimer?.invalidate()
         saveTimer = nil
-        guard let node, let store, dirty else { return }
+        guard let node, let store, dirty, !showingElsewhereNote else { return }
         let text = textView.string
         do {
             try store.write(text, to: node)
@@ -356,7 +402,10 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
     }
 
     /// Current tags of the open document (from the text, including unsaved edits).
-    var currentTags: Set<String> { node == nil ? [] : Tags.extract(from: textView.string) }
+    var currentTags: Set<String> { node == nil || showingElsewhereNote ? [] : Tags.extract(from: textView.string) }
+
+    /// The document, when this editor shows its text (not the note about a separate window).
+    var editableNode: OutlineNode? { showingElsewhereNote ? nil : node }
 
     // MARK: - Images
 

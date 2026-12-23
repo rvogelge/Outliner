@@ -25,6 +25,15 @@ Or select a document in the tree, then:
 
 Children always move with their parent. The arrow buttons in the toolbar do the same. While the tree is filtered by a search or tags, moving is switched off.
 
+## Separate windows
+
+**File › Open in Separate Window** (**⌘O**, the window button in the toolbar, or **Open in Separate Window** in the tree's right-click menu) opens the selected document in a window of its own. Open as many documents as you like, side by side.
+
+- A document is edited in one place at a time: while it has its own window, the main window shows a note with **Show Window** instead of the text.
+- Renaming, moving or deleting the document in the tree updates (or closes) its window.
+- **Esc** or **File › Show in Outline** (**⇧⌘L**) in a separate window selects the document in the tree.
+- Windows that are open when you quit open again at the next start.
+
 ## Renaming
 
 - Change the first line of the document, or
