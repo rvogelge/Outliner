@@ -16,6 +16,11 @@ if let i = arguments.firstIndex(of: "--export-manual"), arguments.count > i + 2 
 }
 
 let app = NSApplication.shared
+// `Outliner --test-mind-map <empty folder>` (used by scripts/test-mindmap.sh).
+if let i = arguments.firstIndex(of: "--test-mind-map"), arguments.count > i + 1 {
+    app.setActivationPolicy(.accessory)
+    MapSelfTest.run(in: URL(fileURLWithPath: arguments[i + 1], isDirectory: true))
+}
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.regular)

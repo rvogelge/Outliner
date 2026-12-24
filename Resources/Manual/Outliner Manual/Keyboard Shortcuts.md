@@ -31,6 +31,22 @@
 | Tab ⇧Tab | indent / outdent list item |
 | ⌘F ⌘G | find, find next |
 
+## Mind map
+
+| Keys | Action |
+| --- | --- |
+| ⌃⌘M | open the selected document as a mind map |
+| Tab | new child node |
+| ⌘N | new node beside the selected one |
+| Return | edit the document |
+| arrows | move the selection |
+| ⌘ + arrows | reorder / move in or out one level |
+| ⌥⌘ + arrows | put a main branch on that side of the centre |
+| Space | fold / unfold |
+| F2 | rename |
+| ⌃⌘S | show / hide the document |
+| ⌥⌘+ ⌥⌘- ⌥⌘0 ⌥⌘9 | zoom in, out, actual size, fit |
+
 ## Everywhere
 
 | Keys | Action |

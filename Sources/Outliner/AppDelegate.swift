@@ -52,6 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         file.addItem(item("New Child Document", #selector(MainWindowController.newChildDocument(_:)), "+"))
         file.addItem(.separator())
         file.addItem(item("Open in Separate Window", #selector(MainWindowController.openInSeparateWindow(_:)), "o"))
+        file.addItem(item("Open as Mind Map", #selector(MainWindowController.openMindMap(_:)), "m", [.command, .control]))
+        file.addItem(item("Mind Map of All Documents", #selector(MainWindowController.openFullMindMap(_:)), ""))
         file.addItem(item("Show in Outline", #selector(DocumentWindowController.showInOutline(_:)), "l", [.command, .shift]))
         file.addItem(.separator())
         file.addItem(item("Import Markdown Files…", #selector(MainWindowController.importMarkdownFiles(_:)), "o", [.command, .shift]))
@@ -138,7 +140,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // View
         let view = submenu(main, "View")
-        view.addItem(item("Show/Hide Navigator", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control]))
+        view.addItem(item("Show/Hide Navigator (Document in Mind Map)", #selector(NSSplitViewController.toggleSidebar(_:)), "s", [.command, .control]))
+        view.addItem(.separator())
+        view.addItem(item("Zoom Mind Map In", #selector(MapWindowController.zoomMapIn(_:)), "+", [.command, .option]))
+        view.addItem(item("Zoom Mind Map Out", #selector(MapWindowController.zoomMapOut(_:)), "-", [.command, .option]))
+        view.addItem(item("Actual Size", #selector(MapWindowController.actualMapSize(_:)), "0", [.command, .option]))
+        view.addItem(item("Fit Mind Map in Window", #selector(MapWindowController.fitMap(_:)), "9", [.command, .option]))
+        view.addItem(.separator())
         view.addItem(item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]))
 
         // Window

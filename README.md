@@ -83,6 +83,33 @@ Markdown markup is hidden except on the line with the caret. Hover a formatted w
 
 The toolbar has buttons for new document, new child, delete, move up/down/out/in and Show in Finder.
 
+## Mind maps
+
+**Open as Mind Map** (right-click a document in the navigator, ⌃⌘M, or the toolbar button) opens a separate window with
+that document in the centre and its sub-documents around it. File › Mind Map of All Documents shows the whole outline.
+Several maps can be open. Every node is a document, so changes appear in the navigator and in all maps at once.
+
+| Mind map | |
+|---|---|
+| click / double click (or Return) | select / edit the document in a panel on the right (Esc: back to the map) |
+| Tab | new child node; while typing a title: keep it and add a child |
+| ⌘N, ⌘+ | new node beside the selected one, new child |
+| arrows | move the selection as seen on screen; away from the root unfolds, towards it folds |
+| ⌘ + arrows | along the level: reorder; away from the root: into the previous sibling; towards it: out a level |
+| ⌥⌘ + arrows | put a main branch on the left, right, top or bottom of the root |
+| drag | onto a node: child; onto its edge: before / after it; a main branch to free space: that side of the root |
+| Space, F2, ⌘-, ⌘C ⌘V ⌥⌘V ⌘D | fold, rename, delete, copy, paste, paste as child, duplicate |
+| ⌃⌘S, ⌥⌘+ ⌥⌘- ⌥⌘0 ⌥⌘9 | show / hide the document, zoom in / out / actual size / fit |
+
+On the right side, ⌘ + arrows work exactly as in the navigator; on the other sides they are turned to match the picture.
+⌘ + arrow towards the root moves a main branch to the opposite side.
+
+Order, sides, folding and colours are kept outside the outline, in
+`~/Library/Application Support/Outliner/Mind Maps/<root>-<hash>.json`. A map shows the navigator's order until nodes are
+reordered in a map; reordering there never changes `.outliner.json`. The layout of the former stand-alone Mindmap app is
+taken over the first time. Code: `Sources/Outliner/MindMap/`; `scripts/test-mindmap.sh` drives real windows on a
+throw-away outline.
+
 ## Search
 
 The search field above the document tree (⇧⌘F) filters the tree as you type: documents whose title or text

@@ -141,6 +141,7 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
         menu.addItem(withTitle: "New Child Document", action: #selector(MainWindowController.newChildDocument(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Open in Separate Window", action: #selector(MainWindowController.openInSeparateWindow(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "Open as Mind Map", action: #selector(MainWindowController.openMindMap(_:)), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Copy", action: #selector(MainWindowController.copyDocument(_:)), keyEquivalent: "")
         menu.addItem(withTitle: "Paste", action: #selector(MainWindowController.pasteDocument(_:)), keyEquivalent: "")

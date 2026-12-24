@@ -47,8 +47,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
         navigator.delegate = self
         editor.delegate = self
-        editor.isOpenElsewhere = { [weak self] node in self?.documentWindow(for: node) != nil }
-        editor.onShowElsewhere = { [weak self] node in self?.documentWindow(for: node)?.showWindow(nil) }
+        editor.isOpenElsewhere = { [weak self] node in self?.windowEditing(node) != nil }
+        editor.onShowElsewhere = { [weak self] node in self?.windowEditing(node)?.showWindow(nil) }
         tagsPanel.delegate = self
         window.onControlTab = { [weak self] in self?.switchFocus(nil) }
 
@@ -66,12 +66,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     private func openRoot(_ url: URL) {
         saveAllEditors()
         for wc in documentWindows { wc.window?.close() }
+        for wc in mapWindows { wc.window?.close() }
         editor.detach()
         store = DocumentStore(rootURL: url)
         store.didMutate = { [weak self] in self?.ignoreFileEventsUntil = Date().addingTimeInterval(1.5) }
         navigator.store = store
         editor.store = store
         installManualIfNeeded()
+        mapModel = MapModel(store: store, layout: MapLayout(rootURL: url))
         tagsPanel.clearSelection(nil)
         navigator.setFilter([])
         navigator.reload(expandedPaths: Settings.expandedPaths, select: Settings.lastSelectedPath)
@@ -120,6 +122,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     private func reloadFromDisk() {
+        // Not in the middle of typing a title or dragging in a map.
+        if mapWindows.contains(where: { $0.map.isBusy }) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.reloadFromDisk() }
+            return
+        }
+        let mapPaths = mapWindows.map { ($0, $0.paths) }
         let expanded = navigator.expandedPaths()
         let selectedPath = navigator.selectedNode?.pathComponents
         let editorPath = editor.node?.pathComponents
@@ -141,6 +149,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
                 wc.closeDiscarding()
             }
         }
+        mapModel.layout.reconcile(with: store.root)
+        for (wc, paths) in mapPaths { wc.restore(paths) }
+        saveMapLayout()
         updateTitle()
     }
 
@@ -171,6 +182,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         refreshDocumentWindows(after: node)
         refreshTags()
         updateTitle()
+        treeChanged()
     }
 
     // MARK: - Tags
@@ -318,10 +330,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     private func delete(_ node: OutlineNode) {
         guard let parent = node.parent, let index = node.indexInParent else { return }
-        if let open = editor.node, open === node || node.isAncestor(of: open) { editor.detach() }
-        for wc in documentWindows {
-            if let open = wc.node, open === node || node.isAncestor(of: open) { wc.closeDiscarding() }
-        }
+        closeEditors(of: node)
         let expanded = navigator.expandedNodes()
         do { try store.delete(node) } catch { present(error) }
         let next: OutlineNode? = parent.children.isEmpty
@@ -331,7 +340,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         refreshTags()
         editor.show(next)
         updateTitle()
+        treeChanged()
         window?.makeFirstResponder(navigator.outlineView)
+    }
+
+    /// Before a document is deleted: nothing may write it (or a sub-document) back.
+    func closeEditors(of node: OutlineNode) {
+        if let open = editor.node, open === node || node.isAncestor(of: open) { editor.detach() }
+        for wc in documentWindows {
+            if let open = wc.node, open === node || node.isAncestor(of: open) { wc.closeDiscarding() }
+        }
+        for wc in mapWindows { wc.detachEditor(from: node) }
     }
 
     @objc func renameOutlineDocument(_ sender: Any?) {
@@ -358,10 +377,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         documentWindows.first { $0.node === node }
     }
 
-    /// Saves the main editor and every separate window.
+    /// Saves the main editor and every other window.
     func saveAllEditors() {
         editor.saveNow()
         for wc in documentWindows { wc.editor.saveNow() }
+        for wc in mapWindows { wc.editor.saveNow() }
     }
 
     @objc func openInSeparateWindow(_ sender: Any?) {
@@ -374,26 +394,32 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             existing.showWindow(nil)
             return
         }
-        editor.saveNow()
+        saveAllEditors()
         let wc = DocumentWindowController(node: node, store: store, owner: self)
         wc.cascade(from: documentWindows.last?.window ?? window)
         documentWindows.append(wc)
         if activate { wc.showWindow(nil) } else { wc.window?.orderFront(nil) }
         // The main editor now shows a note for this document.
         if editor.node === node { editor.reload(); updateTitle() }
+        for map in mapWindows where map.editor.node === node { map.editor.reload() }
     }
 
     func documentWindowWillClose(_ wc: DocumentWindowController) {
         documentWindows.removeAll { $0 === wc }
-        if let node = wc.node, editor.node === node { editor.reload() }
+        if let node = wc.node { editingMoved(from: node, to: nil, except: nil) }
     }
 
-    func documentWindow(_ wc: DocumentWindowController, didRename node: OutlineNode) {
+    func documentWindow(_ wc: DocumentWindowController, didRename node: OutlineNode) { editorDidRename(node) }
+    func documentWindow(_ wc: DocumentWindowController, didSave node: OutlineNode) { editorDidSave(node) }
+
+    /// A document was renamed / saved in another window.
+    func editorDidRename(_ node: OutlineNode) {
         navigator.refresh(node)
         if editor.node === node { updateTitle(); editor.updateStatus() }
+        treeChanged()
     }
 
-    func documentWindow(_ wc: DocumentWindowController, didSave node: OutlineNode) {
+    func editorDidSave(_ node: OutlineNode) {
         navigator.refresh(node)
         if store.consumeTagsChanged() { refreshTags() }
     }
@@ -414,6 +440,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             if let node { wc.editor.reloadIfShowing(node) }
             wc.updateTitle()
         }
+        if let node { for wc in mapWindows { wc.editor.reloadIfShowing(node) } }
     }
 
     /// Reopens the separate windows that were open when Outliner quit.
@@ -424,6 +451,85 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
             if let node = store.root.node(at: path) { openSeparateWindow(for: node, activate: false) }
         }
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: - Mind maps
+
+    private(set) var mapModel: MapModel!
+    private(set) var mapWindows: [MapWindowController] = []
+
+    /// A mind map with the selected document in the centre.
+    @objc func openMindMap(_ sender: Any?) { openMap(root: navigator.selectedNode ?? editor.node ?? store.root) }
+
+    /// A mind map of the whole outline.
+    @objc func openFullMindMap(_ sender: Any?) { openMap(root: store.root) }
+
+    func openMap(root: OutlineNode) {
+        saveAllEditors()
+        if let existing = mapWindows.first(where: { $0.root === root }) { existing.showWindow(nil); return }
+        let wc = MapWindowController(root: root, model: mapModel, outliner: self)
+        if let last = mapWindows.last?.window {
+            wc.window?.setFrameTopLeftPoint(NSPoint(x: last.frame.minX + 30, y: last.frame.maxY - 30))
+        }
+        mapWindows.append(wc)
+        wc.showWindow(nil)
+        saveMapLayout()
+    }
+
+    func mapWindowWillClose(_ wc: MapWindowController) {
+        saveMapLayout()
+        mapWindows.removeAll { $0 === wc }
+    }
+
+    /// The separate window or mind map (other than `except`) in which the document is being edited.
+    func windowEditing(_ node: OutlineNode, except: MapWindowController? = nil) -> NSWindowController? {
+        documentWindow(for: node) ?? mapWindows.first { $0 !== except && $0.editor.editableNode === node }
+    }
+
+    /// A window stopped editing `old` and now edits `new`: the others show the text or the note.
+    func editingMoved(from old: OutlineNode?, to new: OutlineNode?, except: MapWindowController?) {
+        let editors = [editor] + mapWindows.filter { $0 !== except }.map(\.editor)
+        for e in editors { if let node = e.node, node === old || node === new { e.reload() } }
+    }
+
+    /// Runs a change made in a mind map and updates the main window and all maps. Returns the node to select.
+    func changeTree(_ body: () throws -> OutlineNode?) throws -> OutlineNode? {
+        saveAllEditors()
+        let expanded = navigator.expandedNodes()
+        let selected = navigator.selectedNode
+        defer {
+            let keep = selected.flatMap { mapModel.contains($0) ? $0 : nil }
+            navigator.rebuild(expanded: expanded, select: keep)
+            if editor.node == nil { editor.show(keep) }
+            refreshTags()
+            updateTitle()
+            treeChanged()
+        }
+        let result = try body()
+        if let result {
+            editor.reloadIfShowing(result)
+            refreshDocumentWindows(after: result)
+        }
+        return result
+    }
+
+    /// Call after documents were added, renamed, moved or deleted.
+    private func treeChanged() {
+        mapModel.layout.reconcile(with: store.root)
+        for wc in mapWindows { wc.treeChanged() }
+        saveMapLayout()
+    }
+
+    /// Nodes were folded: maps that show the same documents follow.
+    func mapLayoutChanged(by source: MapWindowController) {
+        for wc in mapWindows where wc !== source { wc.treeChanged() }
+        saveMapLayout()
+    }
+
+    /// Nothing is written until the first mind map is opened.
+    private func saveMapLayout() {
+        guard !mapWindows.isEmpty || FileManager.default.fileExists(atPath: mapModel.layout.url.path) else { return }
+        do { try mapModel.layout.save() } catch { NSLog("Could not save the mind map layout: %@", error.localizedDescription) }
     }
 
     // MARK: - Copy & paste documents
@@ -788,6 +894,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         refreshTags()
         if let first = summary.firstCreated { editor.show(first) }
         updateTitle()
+        treeChanged()
 
         guard let window else { return }
         let alert = NSAlert()
@@ -897,7 +1004,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         case #selector(removeTag(_:)):
             return !editor.currentTags.isEmpty
         case #selector(saveOutlineDocument(_:)):
-            return editor.node != nil || !documentWindows.isEmpty
+            return editor.node != nil || !documentWindows.isEmpty || !mapWindows.isEmpty
         case #selector(focusEditor(_:)):
             return editor.editableNode != nil
         default:
@@ -936,6 +1043,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         editor.reloadIfShowing(node)
         refreshDocumentWindows(after: node)
         updateTitle()
+        treeChanged()
         return true
     }
 
@@ -963,6 +1071,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     func editor(_ editor: EditorViewController, didRename node: OutlineNode) {
         navigator.refresh(node)
         updateTitle()
+        treeChanged()
     }
 
     func editor(_ editor: EditorViewController, didSave node: OutlineNode) {
@@ -983,6 +1092,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         isClosing = true
         // The app quits with its main window; the separate windows close with it.
         for wc in documentWindows { wc.window?.close() }
+        for wc in mapWindows { wc.window?.close() }
     }
     func windowDidResignKey(_ notification: Notification) { saveAllEditors() }
 
@@ -1015,6 +1125,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
                  symbol: "square.and.arrow.down", action: #selector(importFromNotes(_:))),
         ToolItem(id: .init("separateWindow"), label: "Separate Window", tip: "Open the document in a separate window (⌘O)",
                  symbol: "macwindow.badge.plus", action: #selector(openInSeparateWindow(_:))),
+        ToolItem(id: .init("mindMap"), label: "Mind Map", tip: "Open a mind map with the selected document in the centre (⌃⌘M)",
+                 symbol: "point.3.connected.trianglepath.dotted", action: #selector(openMindMap(_:))),
         ToolItem(id: .init("reveal"), label: "Show in Finder", tip: "Show the file in Finder (⇧⌘R)",
                  symbol: "folder", action: #selector(revealInFinder(_:))),
     ]
@@ -1025,7 +1137,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [.toggleSidebar, .sidebarTrackingSeparator] + Self.ids("new", "newChild", "delete") + [.space]
-            + Self.ids("up", "down", "outdent", "indent") + [.flexibleSpace] + Self.ids("tag", "mail") + [Self.shareItem] + Self.ids("separateWindow", "importNotes", "reveal")
+            + Self.ids("up", "down", "outdent", "indent") + [.flexibleSpace] + Self.ids("tag", "mail") + [Self.shareItem] + Self.ids("separateWindow", "mindMap", "importNotes", "reveal")
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -1056,7 +1168,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 }
 
-/// Main window: catches ⌃⇥ / ⌃⇧⇥ before text views or tables use it.
+/// Main window and mind maps: catches ⌃⇥ / ⌃⇧⇥ before text views or tables use it.
 final class OutlinerWindow: NSWindow {
     var onControlTab: (() -> Void)?
 
