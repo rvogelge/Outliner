@@ -1024,6 +1024,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         move(direction)
     }
 
+    func navigator(_ nav: NavigatorViewController, openMindMapWithRoot node: OutlineNode) {
+        openMap(root: node)
+    }
+
     func navigator(_ nav: NavigatorViewController, moveNode node: OutlineNode, to parent: OutlineNode, at index: Int) {
         performTreeChange(select: node) {
             try store.move(node, to: parent, at: index)

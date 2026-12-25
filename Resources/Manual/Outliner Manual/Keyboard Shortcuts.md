@@ -36,6 +36,7 @@
 | Keys | Action |
 | --- | --- |
 | ⌃⌘M | open the selected document as a mind map |
+| ⇧ double click (tree) | mind map with the clicked document in the centre |
 | Tab | new child node |
 | ⌘N | new node beside the selected one |
 | Return | edit the document |

@@ -3,6 +3,7 @@
 A mind map shows a document in the centre and its sub-documents around it.
 
 - **Right-click** a document in the tree and choose **Open as Mind Map** (or press **⌃⌘M**). The map opens in a window of its own.
+- **⇧-double-click** a document in the tree to open a map with that document in the centre.
 - **File › Mind Map of All Documents** shows the whole outline.
 - In a map, **Open as Mind Map** opens another map with the selected node in the centre.
 

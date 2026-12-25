@@ -85,7 +85,7 @@ The toolbar has buttons for new document, new child, delete, move up/down/out/in
 
 ## Mind maps
 
-**Open as Mind Map** (right-click a document in the navigator, ⌃⌘M, or the toolbar button) opens a separate window with
+**Open as Mind Map** (right-click a document in the navigator, ⇧-double-click it, ⌃⌘M, or the toolbar button) opens a separate window with
 that document in the centre and its sub-documents around it. File › Mind Map of All Documents shows the whole outline.
 Several maps can be open. Every node is a document, so changes appear in the navigator and in all maps at once.
 

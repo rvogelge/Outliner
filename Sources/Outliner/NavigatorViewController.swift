@@ -12,6 +12,7 @@ protocol NavigatorDelegate: AnyObject {
     func navigatorRequestsDelete(_ nav: NavigatorViewController)
     func navigatorExpansionChanged(_ nav: NavigatorViewController)
     func navigator(_ nav: NavigatorViewController, moveNode node: OutlineNode, to parent: OutlineNode, at index: Int)
+    func navigator(_ nav: NavigatorViewController, openMindMapWithRoot node: OutlineNode)
 }
 
 /// Outline view that turns ⌘+arrow keys into move commands.
@@ -346,6 +347,12 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
 
     @objc private func doubleClicked(_ sender: Any?) {
         let row = outlineView.clickedRow
+        // ⇧ double click anywhere on the row: a mind map with this document as its root.
+        if row >= 0, let node = outlineView.item(atRow: row) as? OutlineNode,
+           NSApp.currentEvent?.modifierFlags.intersection([.shift, .command, .option, .control]) == .shift {
+            delegate?.navigator(self, openMindMapWithRoot: node)
+            return
+        }
         guard row >= 0, let node = outlineView.item(atRow: row) as? OutlineNode,
               let field = (outlineView.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTableCellView)?.textField,
               let event = NSApp.currentEvent else { return }
