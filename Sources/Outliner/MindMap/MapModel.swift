@@ -1,7 +1,7 @@
 import Foundation
 
-/// The outline seen through the layout of the mind maps. Hierarchy changes go to the documents;
-/// reordering siblings only changes the layout.
+/// The outline seen through the layout of the mind maps. All changes, including the order of
+/// siblings, go to the documents, so the navigator and every map show the same order.
 final class MapModel {
     let store: DocumentStore
     let layout: MapLayout
@@ -22,36 +22,25 @@ final class MapModel {
         node.parent.flatMap { children(of: $0).firstIndex { $0 === node } }
     }
 
-    /// Adds a node to `parent` through `add` (which gets the index in the navigator's order) so that it
-    /// appears at `index` in the map.
-    private func place(in parent: OutlineNode, at index: Int, _ add: (Int) throws -> OutlineNode) throws -> OutlineNode {
-        let siblings = children(of: parent)
-        let i = max(0, min(index, siblings.count))
-        let storeIndex = i == siblings.count ? siblings.count : i == 0 ? 0 : siblings[i - 1].indexInParent! + 1
-        var titles = siblings.map(\.title)
-        let ownOrder = layout.hasOwnOrder(parent)
-        let node = try add(storeIndex)
-        titles.insert(node.title, at: i)
-        if ownOrder { layout.setOrder(titles, of: parent) }
+    private func added(_ node: OutlineNode, in parent: OutlineNode) -> OutlineNode {
         layout.setExpanded(true, parent)
         layout.reconcile(with: root)
         return node
     }
 
     func create(in parent: OutlineNode, at index: Int) throws -> OutlineNode {
-        try place(in: parent, at: index) { try store.createDocument(in: parent, at: $0) }
+        added(try store.createDocument(in: parent, at: index), in: parent)
     }
 
     func create(fromText text: String, in parent: OutlineNode, at index: Int) throws -> OutlineNode {
-        try place(in: parent, at: index) { try store.createDocument(fromText: text, in: parent, at: $0) }
+        added(try store.createDocument(fromText: text, in: parent, at: index), in: parent)
     }
 
     func copy(from url: URL, to parent: OutlineNode, at index: Int) throws -> OutlineNode {
-        try place(in: parent, at: index) { try store.copyDocument(from: url, to: parent, at: $0) }
+        added(try store.copyDocument(from: url, to: parent, at: index), in: parent)
     }
 
     func rename(_ node: OutlineNode, to title: String) throws {
-        guard let parent = node.parent else { return }
         let old = node.pathKey
         try store.rename(node, to: title, uniquify: false)
         store.syncTitleLine(of: node)
@@ -60,26 +49,28 @@ final class MapModel {
     }
 
     func delete(_ node: OutlineNode) throws {
-        guard let parent = node.parent else { return }
         try store.delete(node)
         layout.reconcile(with: root)
     }
 
-    /// `index` counts the map's siblings without the node itself.
+    /// `index` counts the siblings without the node itself. Reordering changes the navigator's order too.
     func move(_ node: OutlineNode, to parent: OutlineNode, at index: Int) throws {
         guard let oldParent = node.parent, parent !== node, !node.isAncestor(of: parent) else { return }
-        if parent === oldParent {
-            var titles = children(of: parent).filter { $0 !== node }.map(\.title)
-            titles.insert(node.title, at: max(0, min(index, titles.count)))
-            layout.setOrder(titles, of: parent)
-            return
-        }
-        _ = try place(in: parent, at: index) {
-            let old = node.pathKey
-            try store.move(node, to: parent, at: $0)
-            layout.rekey(from: old, to: node.pathKey)
-            return node
-        }
+        let old = node.pathKey
+        try store.move(node, to: parent, at: index)
+        layout.rekey(from: old, to: node.pathKey)
+        if parent !== oldParent { layout.setExpanded(true, parent) }
+        layout.reconcile(with: root)
+    }
+
+    /// Where a main branch of `mapRoot` goes in the navigator's order to sit on `side` at `position`
+    /// (counted clockwise within that side; nil = at the end of the side).
+    func ringIndex(for node: OutlineNode, side: MapSide, position: Int?, mapRoot: OutlineNode) -> Int {
+        layout.prepare(root: mapRoot)
+        let others = children(of: mapRoot).filter { $0 !== node }
+        let start = others.filter { layout.side(of: $0).ringRank < side.ringRank }.count
+        let count = others.filter { layout.side(of: $0) == side }.count
+        return start + min(max(0, position ?? count), count)
     }
 
     /// Siblings that lie next to the node in the map of `mapRoot`: for main branches only those on the same side.

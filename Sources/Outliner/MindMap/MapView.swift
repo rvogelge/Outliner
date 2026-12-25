@@ -154,7 +154,9 @@ final class MapView: NSView, NSTextFieldDelegate {
                 let isWide = across / 2 > half.width + levelGap(.right) / 2
                 level = (isWide ? max(half.height, sideReach) : half.height) + levelGap(side)
             }
-            placeAll(list, side, level: side == .right || side == .bottom ? level : -level, cross: -across / 2)
+            // Clockwise from the top right: left and bottom are filled against the reading direction.
+            placeAll(side.isRingReversed ? list.reversed() : list, side,
+                     level: side == .right || side == .bottom ? level : -level, cross: -across / 2)
         }
 
         // The canvas is symmetric, so the root is always in its centre.
@@ -261,7 +263,9 @@ final class MapView: NSView, NSTextFieldDelegate {
         case .left:
             if isExpanded(current.node) { setExpanded(false, current.node) } else if let p = current.parent { select(p.node) }
         case let along:
+            // As seen on screen (main branches on the left and at the bottom run against the list order).
             let level = items.filter { $0.depth == current.depth && $0.side == current.side }
+                .sorted { current.side.isHorizontal ? $0.frame.midY < $1.frame.midY : $0.frame.midX < $1.frame.midX }
             guard let i = level.firstIndex(where: { $0 === current }) else { return }
             let next = along == .up ? i - 1 : i + 1
             if level.indices.contains(next) { select(level[next].node) }
@@ -332,19 +336,22 @@ final class MapView: NSView, NSTextFieldDelegate {
         case .before(let item), .after(let item):
             guard let parent = item.node.parent,
                   var i = model.children(of: parent).filter({ $0 !== node }).firstIndex(where: { $0 === item.node }) else { return }
-            if case .after = drop { i += 1 }
+            // Before/after on screen; main branches on the left and at the bottom run the other way in the order.
+            var after = false
+            if case .after = drop { after = true }
+            if item.depth == 1, item.side.isRingReversed { after.toggle() }
+            if after { i += 1 }
             delegate?.map(self, move: node, to: parent, at: i, side: item.depth == 1 ? item.side : nil)
         case .side(let side):
             // Between the branches already there, according to the position.
             let point = convert(event.locationInWindow, from: nil)
-            let others = model.children(of: root).filter { $0 !== node }
-            let there = others.filter { model.layout.side(of: $0) == side }
-            let next = there.first { n in
+            let there = model.children(of: root).filter { $0 !== node && model.layout.side(of: $0) == side }
+            let before = there.filter { n in
                 guard let f = self.item(for: n)?.frame else { return false }
-                return side.isHorizontal ? f.midY > point.y : f.midX > point.x
-            }
-            let index = next.flatMap { n in others.firstIndex { $0 === n } }
-                ?? there.last.flatMap { n in others.firstIndex { $0 === n }.map { $0 + 1 } } ?? others.count
+                return side.isHorizontal ? f.midY < point.y : f.midX < point.x
+            }.count
+            let position = side.isRingReversed ? there.count - before : before
+            let index = model.ringIndex(for: node, side: side, position: position, mapRoot: root)
             delegate?.map(self, move: node, to: root, at: index, side: side)
         }
     }

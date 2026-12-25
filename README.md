@@ -104,9 +104,12 @@ Several maps can be open. Every node is a document, so changes appear in the nav
 On the right side, ⌘ + arrows work exactly as in the navigator; on the other sides they are turned to match the picture.
 ⌘ + arrow towards the root moves a main branch to the opposite side.
 
-Order, sides, folding and colours are kept outside the outline, in
-`~/Library/Application Support/Outliner/Mind Maps/<root>-<hash>.json`. A map shows the navigator's order until nodes are
-reordered in a map; reordering there never changes `.outliner.json`. The layout of the former stand-alone Mindmap app is
+Maps and the navigator share one order (`.outliner.json`): main branches follow it clockwise from the top right
+(right side top → bottom, bottom right → left, left side bottom → top, top left → right), each side keeping its number of
+branches, so a reorder in the navigator moves a branch along the ring. Reordering in a map, or putting a branch on
+another side, changes the navigator's order. Sides, folding and colours are kept outside the outline, in
+`~/Library/Application Support/Outliner/Mind Maps/<root>-<hash>.json`; the order a map kept on its own in earlier
+versions is no longer used. The layout of the former stand-alone Mindmap app is
 taken over the first time. Code: `Sources/Outliner/MindMap/`; `scripts/test-mindmap.sh` drives real windows on a
 throw-away outline.
 

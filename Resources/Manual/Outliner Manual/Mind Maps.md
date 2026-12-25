@@ -23,4 +23,4 @@ Every node is a document. What you add, rename, move to another level or delete 
 - **Drag** a node onto another one to make it a child, or onto its edge to place it before or after.
 - **⌘** and an arrow key along the level changes the order; away from the centre moves the node into its previous neighbour; towards the centre moves it out one level. A main branch moves to the opposite side.
 
-The order and sides in maps are kept separately: rearranging a map does not change the order in the tree.
+Maps and the tree share one order. The main branches follow the order of the tree **clockwise, starting at the top right**: down the right side, along the bottom from right to left, up the left side and along the top from left to right. Each side keeps its number of branches, so moving a document in the tree moves it along this ring. Reordering in a map changes the order in the tree too, and the other way round. Putting a branch on another side moves it to the matching place in the tree.

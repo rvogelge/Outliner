@@ -194,13 +194,18 @@ final class MapWindowController: NSWindowController, NSWindowDelegate, NSToolbar
     /// root is selected, to the emptier of the right and left sides.
     private func add(in parent: OutlineNode, _ body: () throws -> OutlineNode?) -> Bool {
         var side: MapSide?
+        let atRoot = parent === root && branch == nil
         if parent === root {
             func count(_ s: MapSide) -> Int { model.children(of: root).filter { model.layout.side(of: $0) == s }.count }
             side = branch.map { model.layout.side(of: $0) } ?? (count(.left) < count(.right) ? .left : .right)
         }
         return change {
             let node = try body()
-            if let node, let side { model.layout.setSide(side, of: node) }
+            if let node, let side {
+                // With the root selected, the new branch goes to the end of the chosen side of the ring.
+                if atRoot { try model.move(node, to: root, at: model.ringIndex(for: node, side: side, position: nil, mapRoot: root)) }
+                model.layout.setSide(side, of: node)
+            }
             return node
         }
     }
@@ -451,7 +456,13 @@ final class MapWindowController: NSWindowController, NSWindowDelegate, NSToolbar
     func map(_ map: MapView, move arrow: MoveDirection) {
         map.endEditing(commit: true)
         guard let branch else { NSSound.beep(); return }
-        let side = side(of: branch), direction = side.meaning(of: arrow)
+        let side = side(of: branch)
+        var direction = side.meaning(of: arrow)
+        // Main branches run clockwise: on the left (bottom → top) and at the bottom (right → left)
+        // the previous sibling lies the other way on screen.
+        if branch.parent === root, side.isRingReversed {
+            if direction == .up { direction = .down } else if direction == .down { direction = .up }
+        }
         // A main branch cannot leave the map: towards the root means to the other side of it.
         if direction == .left, branch.parent === root { place(branch, side.opposite) } else { move(direction) }
     }
@@ -462,8 +473,14 @@ final class MapWindowController: NSWindowController, NSWindowDelegate, NSToolbar
         place(branch, side)
     }
 
+    /// Puts a main branch at the end of `side` (clockwise), moving it in the navigator's order to match.
     private func place(_ branch: OutlineNode, _ side: MapSide) {
-        change { model.layout.setSide(side, of: branch); return branch }
+        change {
+            let index = model.ringIndex(for: branch, side: side, position: nil, mapRoot: root)
+            try model.move(branch, to: root, at: index)
+            model.layout.setSide(side, of: branch)
+            return branch
+        }
     }
 
     func map(_ map: MapView, move node: OutlineNode, to parent: OutlineNode, at index: Int, side: MapSide?) {
