@@ -288,6 +288,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         createDocument(in: parent, at: index)
     }
 
+    /// A new document at the end of the root folder (the root row's menu).
+    @objc func newTopLevelDocument(_ sender: Any?) {
+        createDocument(in: store.root, at: store.root.children.count)
+    }
+
+    @objc func revealRootInFinder(_ sender: Any?) {
+        NSWorkspace.shared.activateFileViewerSelecting([store.root.childrenFolderURL])
+    }
+
     @objc func newChildDocument(_ sender: Any?) {
         let parent = navigator.selectedNode ?? store.root
         createDocument(in: parent, at: parent.children.count)

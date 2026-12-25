@@ -27,8 +27,11 @@ final class NavigatorOutlineView: NSOutlineView {
         super.keyDown(with: event)
     }
 
+    var rootMenu: NSMenu?
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let row = self.row(at: convert(event.locationInWindow, from: nil))
+        if row >= 0, (item(atRow: row) as? OutlineNode)?.isRoot == true { return rootMenu }
         if row >= 0, !selectedRowIndexes.contains(row) {
             selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
@@ -156,6 +159,12 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
         menu.addItem(.separator())
         menu.addItem(withTitle: "Delete…", action: #selector(MainWindowController.deleteOutlineDocument(_:)), keyEquivalent: "")
         outlineView.menu = menu
+        let rootMenu = NSMenu()
+        rootMenu.addItem(withTitle: "New Document", action: #selector(MainWindowController.newTopLevelDocument(_:)), keyEquivalent: "")
+        rootMenu.addItem(.separator())
+        rootMenu.addItem(withTitle: "Reveal in Finder", action: #selector(MainWindowController.revealRootInFinder(_:)), keyEquivalent: "")
+        rootMenu.addItem(withTitle: "Change Folder…", action: #selector(AppDelegate.showSettings(_:)), keyEquivalent: "")
+        outlineView.rootMenu = rootMenu
         outlineView.applyInterfaceDesign()
         NotificationCenter.default.addObserver(self, selector: #selector(designChanged), name: .interfaceDesignChanged, object: nil)
 
@@ -273,6 +282,7 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
         suppressSelection = !notify
         defer { suppressSelection = false }
         guard let node else { outlineView.deselectAll(nil); return }
+        if let root = store?.root { outlineView.expandItem(root) }
         var ancestors: [OutlineNode] = []
         var p = node.parent
         while let cur = p, !cur.isRoot { ancestors.insert(cur, at: 0); p = cur.parent }
@@ -322,6 +332,7 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
         defer { suppressSelection = false }
         outlineView.reloadData()
         guard let root = store?.root else { return }
+        outlineView.expandItem(root)
         func walk(_ n: OutlineNode) {
             for c in n.children where isExpanded(c) && !c.children.isEmpty {
                 outlineView.expandItem(c)
@@ -347,6 +358,7 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
 
     @objc private func doubleClicked(_ sender: Any?) {
         let row = outlineView.clickedRow
+        if row >= 0, (outlineView.item(atRow: row) as? OutlineNode)?.isRoot == true { return }
         // ⇧ double click anywhere on the row: a mind map with this document as its root.
         if row >= 0, let node = outlineView.item(atRow: row) as? OutlineNode,
            NSApp.currentEvent?.modifierFlags.intersection([.shift, .command, .option, .control]) == .shift {
@@ -364,18 +376,30 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
 
     // MARK: - Data source
 
+    // The root folder is the one top-level row; the documents hang below it.
+
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
         guard let store else { return 0 }
-        return children(of: (item as? OutlineNode) ?? store.root).count
+        guard let node = item as? OutlineNode else { return 1 }
+        return children(of: node).count
     }
 
     func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
-        children(of: (item as? OutlineNode) ?? store!.root)[index]
+        guard let node = item as? OutlineNode else { return store!.root }
+        return children(of: node)[index]
     }
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
         guard let node = item as? OutlineNode else { return false }
         return !children(of: node).isEmpty
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
+        (item as? OutlineNode)?.isRoot != true
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, shouldCollapseItem item: Any) -> Bool {
+        (item as? OutlineNode)?.isRoot != true
     }
 
     // MARK: - Drag documents (move inside the tree; to Finder, Mail… as the .md file)
@@ -384,7 +408,7 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
     private var draggedNode: OutlineNode?
 
     func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> NSPasteboardWriting? {
-        guard let node = item as? OutlineNode, outlineView.editedRow < 0 else { return nil }
+        guard let node = item as? OutlineNode, !node.isRoot, outlineView.editedRow < 0 else { return nil }
         let pbItem = NSPasteboardItem()
         pbItem.setString(node.pathKey, forType: Self.dragType)
         if node.hasFile { pbItem.setString(node.fileURL.absoluteString, forType: .fileURL) }
@@ -422,7 +446,10 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
 
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo,
                      proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
-        guard !isFiltering else { return [] }
+        guard !isFiltering, let store else { return [] }
+        if item == nil {
+            outlineView.setDropItem(store.root, dropChildIndex: index <= 0 ? 0 : store.root.children.count)
+        }
         if let node = internalDrag(info) {
             let target = item as? OutlineNode
             // Not onto or into itself.
@@ -446,7 +473,7 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
         }
         let urls = droppedMarkdown(info)
         guard !urls.isEmpty else { return false }
-        delegate?.navigator(self, importFiles: urls, into: item as? OutlineNode, at: index)
+        delegate?.navigator(self, importFiles: urls, into: item as? OutlineNode ?? store?.root, at: index)
         return true
     }
 
@@ -457,9 +484,11 @@ final class NavigatorViewController: NSViewController, NSOutlineViewDataSource, 
         let id = NSUserInterfaceItemIdentifier("NodeCell")
         let cell = outlineView.makeView(withIdentifier: id, owner: self) as? NSTableCellView ?? makeCell(id)
         cell.textField?.stringValue = node.title
-        cell.textField?.textColor = isMatching(node) ? .labelColor : .tertiaryLabelColor
+        cell.textField?.textColor = node.isRoot || isMatching(node) ? .labelColor : .tertiaryLabelColor
+        cell.toolTip = node.isRoot ? node.childrenFolderURL.path : nil
         let symbol: String
-        if !node.hasFile { symbol = "folder" }
+        if node.isRoot { symbol = "folder.fill" }
+        else if !node.hasFile { symbol = "folder" }
         else if node.children.isEmpty { symbol = "doc.text" }
         else { symbol = "doc.on.doc" }
         cell.imageView?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)

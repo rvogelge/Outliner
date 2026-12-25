@@ -8,6 +8,10 @@
 
 ## Navigating the tree
 
+The top row of the tree is the root folder itself (folder icon); all documents hang below it. Hover over it to see
+its path. Its right-click menu has **New Document** (at the end of the root folder), **Reveal in Finder** and
+**Change Folder…**. Drop a document onto it to move it to the top level. The row itself can't be selected or renamed.
+
 - **↑ ↓** select the previous / next document.
 - **→** expands a document that has children, **←** collapses it.
 - Click the arrow in front of a document to show or hide its children.
