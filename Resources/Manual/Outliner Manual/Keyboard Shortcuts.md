@@ -1,5 +1,7 @@
 # Keyboard Shortcuts
 
+**Help › Keyboard Shortcuts** (**⌥⌘K**) shows all keys in a window of their own, with a search field. It lists the menu shortcuts exactly as the menus have them.
+
 ## Tree (navigator)
 
 | Keys | Action |
@@ -64,3 +66,4 @@
 | ⇧⌘R | reveal in Finder |
 | ⌃⌘S | show / hide the sidebar |
 | ⌘, | settings |
+| ⌥⌘K | this list of shortcuts in a window |

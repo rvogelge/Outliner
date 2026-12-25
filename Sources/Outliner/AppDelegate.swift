@@ -24,6 +24,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow?.window?.makeKeyAndOrderFront(nil)
     }
 
+    @objc func showKeyboardShortcuts(_ sender: Any?) {
+        KeyboardShortcutsWindowController.shared.showWindow(nil)
+    }
+
     // MARK: - Menus
 
     private func buildMainMenu() -> NSMenu {
@@ -160,6 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Help
         let help = submenu(main, "Help")
         help.addItem(item("Outliner Manual", #selector(MainWindowController.showManual(_:)), "?"))
+        help.addItem(item("Keyboard Shortcuts", #selector(showKeyboardShortcuts(_:)), "k", [.command, .option], target: self))
         NSApp.helpMenu = help
 
         return main

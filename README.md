@@ -60,6 +60,9 @@ stays deleted). **Help › Outliner Manual** (⌘?) opens it or puts it back.
 
 ## Keys
 
+Help › Keyboard Shortcuts (⌥⌘K) lists every key in a searchable window; its menu section is read from the menus
+themselves, so it always shows the shortcuts in use.
+
 | Navigator | |
 |---|---|
 | ↑ ↓ ← → | move selection, collapse / expand |
